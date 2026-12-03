@@ -1,6 +1,7 @@
 /* 个人 Agent 能力库 — 画廊式前端 */
 import { renderProjects } from './projects.js';
 import { renderWorkers } from './workers.js';
+import { renderCatalog, activityNavigation } from './resources.js';
 import { openDocumentPreview } from './document-preview.js';
 
 /* ============================== 基础工具 ============================== */
@@ -1161,12 +1162,13 @@ const PAGES = [
   ['projects', 'folder', '代码项目', null],
   ['collections', 'folder', '集合', 'collections'],
   ['sites', 'globe', '网站', 'sites'],
+  ['resources', 'resource', '统一资源', null],
   ['workers', 'wifi', '设备与工具', null],
   ['agents', 'plug', '连接 Agent', 'agents'],
   ['approvals', 'bell', '待确认', 'approvals'],
   ['logs', 'history', '记录', null],
 ];
-const ALL_PAGES = ['library', 'projects', 'collections', 'sites', 'workers', 'agents', 'approvals', 'logs', 'trial', 'runs', 'settings'];
+const ALL_PAGES = ['library', 'projects', 'collections', 'sites', 'resources', 'workers', 'agents', 'approvals', 'logs', 'trial', 'runs', 'settings'];
 
 function go(page, collection = 'all') {
   const hash = page === 'library' && collection !== 'all' ? `#library/${collection}` : `#${page}`;
@@ -1192,7 +1194,7 @@ async function route() {
     if (S.page === 'library' || S.page === 'collections') await reloadAbilities();
     if (S.page === 'agents' || S.page === 'sites' || S.page === 'trial') await reloadAgentsAndSites();
     if (S.page === 'trial') await reloadAbilities();
-    if (S.page === 'logs') await reloadLogs();
+    if (S.page === 'logs' && (S.user?.role !== 'owner' || arg === 'activity')) await reloadLogs();
     if (S.page === 'approvals') await reloadApprovals();
     if (S.page === 'runs') await reloadRuns();
     if (S.page === 'settings') {
@@ -1238,6 +1240,7 @@ function render() {
   paintNav();
   ({
     projects: () => renderProjects({api, esc, modal, closeModal, toast, confirmAsk}),
+    resources: () => renderCatalog({ api, esc, ic, copyText, openAbility, owner: S.user?.role === 'owner' }),
     workers: () => renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText, confirmAsk, owner: S.user?.role === 'owner' }),
     library: renderLibrary, collections: renderCollections, sites: renderSites, agents: renderAgents,
     logs: renderLogs, trial: renderTrial, approvals: renderApprovals, runs: renderRuns, settings: renderSettings,
@@ -1250,7 +1253,7 @@ function paintAll() {
 
 function paintNav() {
   const ov = S.overview || {};
-  $('#nav').innerHTML = PAGES.filter(([page]) => page !== 'workers' || S.user?.role === 'owner').map(([p, i, n, key]) => {
+  $('#nav').innerHTML = PAGES.filter(([page]) => !['resources', 'workers'].includes(page) || S.user?.role === 'owner').map(([p, i, n, key]) => {
     const c = key ? ov[key] : null;
     const hot = key === 'approvals' && c > 0;
     return `<button data-nav="${p}" class="${S.page === p ? 'active' : ''} ${hot ? 'hot' : ''}">${ic(i)}${n}${c != null && (key !== 'approvals' || c > 0) ? `<span class="navcount">${c}</span>` : ''}</button>`;
@@ -3017,6 +3020,10 @@ async function trashModal() {
 /* ============================== 记录 ============================== */
 
 function renderLogs() {
+  if (S.user?.role === 'owner' && location.hash !== '#logs/activity') {
+    renderCatalog({ api, esc, ic, copyText, openAbility, owner: true, records: true });
+    return;
+  }
   const arr = S.logs;
   $('#main').innerHTML = `
   <div class="page-head">
@@ -3024,6 +3031,7 @@ function renderLogs() {
     <div class="actions">
       <select class="chipselect" id="logfilter">${[['all', '全部事件'], ['discover', 'discover'], ['load', 'load'], ['read_resource', 'read_resource'], ['invoke', 'invoke'], ['website', 'website'], ['authorize', 'authorize']]
         .map(([k, n]) => `<option value="${k}" ${S.logFilter === k ? 'selected' : ''}>${n}</option>`).join('')}</select>
+      ${S.user?.role === 'owner' ? activityNavigation : ''}
       <button class="btn" id="btn-gotrial">${ic('activity', true)} 试用</button>
       <button class="btn danger ghost icon-only" id="btn-clearlogs" aria-label="清空记录" title="清空记录">${ic('trash', true)}</button>
     </div>

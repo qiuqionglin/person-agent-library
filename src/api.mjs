@@ -1,4 +1,5 @@
 import { json, readJson } from './server.mjs';
+import { catalog, executionRecords } from './resources.mjs';
 import fs from 'node:fs';
 import { MAX_DOCUMENT_BYTES, documentLink, documentName, documentPath, documentRef, documentText, hasOriginal, saveOriginal } from './documents.mjs';
 import { previewPage } from './preview.mjs';
@@ -35,6 +36,13 @@ import { githubStatus, saveGithubConfig, testGithub, syncGithub, ensureOriginal,
 import {
   siteRead, siteFetch, verifyAccount, listSiteApprovals, approveSiteRequest, rejectSiteRequest,
 } from './sites.mjs';
+
+function indexParam(params, key, fallback) {
+  if (!params.has(key)) return fallback;
+  const value = params.get(key);
+  assert(/^\d{1,12}$/.test(value), 400, '分页参数无效');
+  return Number(value);
+}
 
 const ok = (res, body = {}) => json(res, 200, body);
 
@@ -126,7 +134,7 @@ export async function handleApi(req, res, url) {
     res.setHeader('Cache-Control','no-store');
     if (p === '/worker/poll') {
       const body = await readJson(req, 64 * 1024);
-      return ok(res, await pollWorker(credential, body?.tools, body?.control === true));
+      return ok(res, await pollWorker(credential, body?.tools, body?.control === true, body?.transfer === true, body?.codex_text === true, body?.inventory));
     }
     if (p === '/worker/control') {
       const body = await readJson(req, 1024);
@@ -186,6 +194,17 @@ export async function handleApi(req, res, url) {
 
   const user = currentUser(req);
   assert(user, 401, '需要登录');
+
+  if (p === '/resources' || p === '/execution-records') {
+    assert(user.role === 'owner', 403, '仅所有者可以浏览统一资源和执行记录');
+    assert(m === 'GET',405,'请求方式不正确');
+    res.setHeader('Cache-Control','no-store');
+    const params=url.searchParams;
+    const common={query:params.get('query')||'',limit:indexParam(params,'limit',50),offset:indexParam(params,'offset',0)};
+    if(p==='/execution-records') return ok(res,await executionRecords({...common,kind:params.get('kind')}));
+    const type=params.get('type');
+    return ok(res,await catalog({owner:true},{...common,types:type?[type]:undefined,status:params.get('status')}));
+  }
 
   if (p === '/workers' || p.startsWith('/workers/')) {
     assert(user.role === 'owner', 403, '仅所有者可以管理执行设备');

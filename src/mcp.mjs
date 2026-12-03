@@ -1,4 +1,5 @@
 import { config } from './config.mjs';
+import { catalog, catalogPrefix, findCatalogResource, RESOURCE_TYPES } from './resources.mjs';
 import { ensureOriginal, githubFile } from './github.mjs';
 import { hasOriginal, originalBase64, originalMime, originalUri } from './documents.mjs';
 import { json, readBody } from './server.mjs';
@@ -12,7 +13,7 @@ import { executeAbility, getApproval } from './executor.mjs';
 import { getRun } from './workflow.mjs';
 import { sitesForAgent, siteRead, siteFetch, getSiteApproval } from './sites.mjs';
 import {
-  listDeviceTools, submitDeviceJob, getDeviceJob, observeDeviceJob, interruptDeviceJob,
+  listDeviceTools, submitDeviceJob, getDeviceJob, observeDeviceJob, interruptDeviceJob, submitArtifactTransfer,
 } from './worker-jobs.mjs';
 import { HttpError, tokenize } from './util.mjs';
 
@@ -36,6 +37,9 @@ const TOOLS = [
         collection: { type: 'string', description: '可选：限定集合 id 或集合名称' },
         kind: { type: 'string', enum: KINDS, description: '可选：限定能力类型' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: '返回条数，默认 8' },
+        unified: { type:'boolean', description:'同时返回当前身份获准发现的统一资源' },
+        resource_types: { type:'array', minItems:1, maxItems:RESOURCE_TYPES.length, items:{type:'string',enum:RESOURCE_TYPES} },
+        offset: { type:'integer', minimum:0, description:'统一资源分页偏移' },
         include_device_tools: { type: 'boolean', description: '可选：提供关键词且未限定集合或类型时，同时返回当前 Agent 的匹配设备工具（device_matches）。' },
       },
       additionalProperties: false,
@@ -159,7 +163,7 @@ const TOOLS = [
   {
     name: 'device_tools',
     title: '发现设备工具',
-    description: '列出所有者绑定给当前 Agent 的设备、在线状态和设备本地提供的 WASI 文档工具。按 id 选择设备和工具。',
+    description: '列出所有者绑定给当前 Agent 的设备、在线状态和设备已登记的 WASI 或原生文档工具。按 id 选择设备和工具。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -192,7 +196,7 @@ const TOOLS = [
   {
     name: 'relay_execute',
     title: '提交设备任务',
-    description: '在已绑定设备上异步运行已登记的 WASI 文档工具。device_tools 返回可用动作 ID。输入为 UTF-8 文本，同一请求重试沿用幂等键和原参数。返回 task_id 和 state。',
+    description: '在已绑定设备上异步运行已登记的文档工具。WASI 工具使用 wasi.run，macOS 属性列表转换使用 native.plist。device_tools 返回可用动作 ID。输入为 UTF-8 文本，同一请求重试沿用幂等键和原参数。返回 task_id 和 state。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -203,7 +207,7 @@ const TOOLS = [
         action: {
           type: 'object',
           properties: {
-            type: { type: 'string', enum: ['wasi.run'] },
+            type: { type: 'string', enum: ['wasi.run','native.plist'] },
             id: { type: 'string', description: '设备上登记的工具 ID' },
             args: { type: 'array', maxItems: 16, items: { type: 'string' } },
             input: { type: 'string', description: '最多 32 KiB UTF-8 文本，默认空文本' },
@@ -237,6 +241,29 @@ const TOOLS = [
   },
 ];
 
+const aliases={execute:'relay_execute',observe:'relay_observe',interrupt:'relay_interrupt'};
+for(const [alias,original] of Object.entries(aliases)) {
+  const definition=TOOLS.find(t=>t.name===original);
+  TOOLS.push({...definition,name:alias});
+}
+TOOLS.push({
+  name:'delegate',title:'委派文本任务',
+  description:'将给定文本交给目标设备已启用的 Codex 分析，返回可由 observe 查看或 interrupt 中止的任务 ID。可在统一资源中查找支持 delegate 的 Agent。',
+  inputSchema:{type:'object',properties:{
+    target:{type:'object',properties:{device_id:{type:'string'}},required:['device_id'],additionalProperties:false},
+    task:{type:'string',enum:['summary','action_items']},text:{type:'string',maxLength:8192,description:'最多 8192 字节的 UTF-8 文本'},
+    idempotency_key:{type:'string',pattern:'^[a-zA-Z0-9_.:-]{1,128}$'}
+  },required:['target','task','text','idempotency_key'],additionalProperties:false},
+});
+TOOLS.push({
+  name:'transfer', title:'传递任务文件',
+  description:'将已授权成功任务的文件交付到同一 Agent 的目标设备收件夹。以 task_id 查询交付回执；重试请使用相同幂等键。',
+  inputSchema:{type:'object',properties:{
+    source_task_id:{type:'string'},target:{type:'object',properties:{device_id:{type:'string'}},required:['device_id'],additionalProperties:false},
+    idempotency_key:{type:'string',pattern:'^[A-Za-z0-9_.:-]{1,128}$'}
+  },required:['source_task_id','target','idempotency_key'],additionalProperties:false},
+});
+
 function deviceOutputUri(id) {
   return 'relay://device-jobs/' + encodeURIComponent(id) + '/output';
 }
@@ -262,6 +289,24 @@ function unauthorized(res) {
 
 async function callTool(ctx, name, args) {
   const { agent, token } = ctx;
+  if (Object.hasOwn(aliases,name)) name=aliases[name];
+  if (name==='delegate') {
+    if (!hasOnlyFields(args,['target','task','text','idempotency_key']) || !hasOnlyFields(args.target,['device_id'])) {
+      return textResult('委派参数无效',true);
+    }
+    try {
+      const { submitTextDelegation }=await import('./delegation.mjs');
+      return textResult(await submitTextDelegation(agent.id,args));
+    } catch(e) { if(e instanceof HttpError && e.status<500) return textResult(e.message,true); throw e; }
+  }
+  if (name==='transfer') {
+    if (!hasOnlyFields(args,['source_task_id','target','idempotency_key']) || !hasOnlyFields(args.target,['device_id'])) {
+      return textResult('文件交付参数无效',true);
+    }
+    try { return textResult(await submitArtifactTransfer(agent.id,args)); }
+    catch(e) { if(e instanceof HttpError && e.status<500) return textResult(e.message,true); throw e; }
+  }
+
 
   if (['device_tools','device_run','device_result','relay_execute','relay_observe','relay_interrupt'].includes(name)) {
     try {
@@ -273,8 +318,13 @@ async function callTool(ctx, name, args) {
       if (name === 'relay_execute') {
         const { target, action, idempotency_key } = args;
         if (!hasOnlyFields(args, ['target','action','idempotency_key']) || !hasOnlyFields(target, ['device_id']) ||
-            !hasOnlyFields(action, ['type','id','args','input','input_task_id']) || action.type !== 'wasi.run') {
-          return textResult('请选择目标设备并提交 wasi.run 类型的文档动作。', true);
+            !hasOnlyFields(action, ['type','id','args','input','input_task_id']) || !['wasi.run','native.plist'].includes(action.type)) {
+          return textResult('请选择目标设备并提交支持的文档动作。', true);
+        }
+        if ((action.type==='native.plist') !== (action.id==='macos:plutil')) return textResult('设备动作与工具类型不匹配',true);
+        if (action.type === 'native.plist' && action.args !== undefined &&
+            (!Array.isArray(action.args) || action.args.length > 1 || action.args.some(format => !['xml1','binary1'].includes(format)))) {
+          return textResult('属性列表格式仅支持 xml1 或 binary1。', true);
         }
         const request = { device_id: target.device_id, tool_id: action.id, args: action.args, request_id: idempotency_key };
         if (Object.hasOwn(action, 'input')) request.input = action.input;
@@ -327,10 +377,21 @@ async function callTool(ctx, name, args) {
     const found = {
       query: q,
       total: results.length,
-      results: results.map((r) => ({ ...summary(r.ability), score: r.score })),
+      results: results.map((r) => ({ ...summary(r.ability, agent), score: r.score })),
       hint: (results.length ? '用 load 读取能力说明，read_resource 读取附属文件，invoke 执行能力。需要登录网站时用 list_sites / site_read。' : '能力库未命中，可换关键词。')
         + '设备上的文档工具用 device_tools 列出，device_run 提交，device_result 查看进度和取回文件。',
     };
+    if (args.unified !== undefined && typeof args.unified !== 'boolean') return textResult('unified 必须是布尔值',true);
+    if (args.unified || args.resource_types !== undefined) {
+      try {
+        const result=await catalog({agent},{query:q,types:args.resource_types,limit,offset:args.offset,
+          ...(args.collection ? {collectionId:collectionId??''} : {}),...(args.kind ? {abilityKind:args.kind} : {})});
+        found.resources=result.resources;
+        found.resource_total=result.total;
+        found.resource_offset=result.offset;
+        found.resource_limit=result.limit;
+      } catch(e) { if(e instanceof HttpError && e.status<500) return textResult(e.message,true); throw e; }
+    }
     if (args.include_device_tools) {
       found.device_matches = [];
       const query = q.trim().toLowerCase().slice(0, 256);
@@ -353,14 +414,39 @@ async function callTool(ctx, name, args) {
 
   if (name === 'load') {
     const loaded = [];
-    for (const id of args.ids || []) {
+    if (!Array.isArray(args.ids)||args.ids.length>20) return textResult('ids 应为最多 20 个资源标识的数组',true);
+    for (const id of args.ids) {
+      if(typeof id==='string' && id.startsWith(catalogPrefix)) {
+        const resource=await findCatalogResource(agent,id);
+        if(!resource) { loaded.push({id,error:'not_found_or_unauthorized'}); continue; }
+        const a=id.startsWith(catalogPrefix+'ability/')?getAbility(resource.native_id):null;
+        if (a && !authorized(agent,a)) {
+          loaded.push({id,error:'not_found_or_unauthorized'});
+          continue;
+        }
+        const item={...resource};
+        if (resource.type==='Application' && resource.operations.includes('invoke')) item.invocation={tool:'invoke',id:resource.id,
+          arguments:{request_id:'<unique-id>',args:[],input:'<text>'}};
+        if (resource.operations.includes('delegate')) item.invocation={tool:'delegate',target:{device_id:resource.device_id},
+          task:'summary',text:'<text>',idempotency_key:'<unique-id>'};
+        if (a && ['Skill','Knowledge','Prompt'].includes(resource.type)) {
+          item.content=a.body; item.assets=(a.assets||[]).map(f=>({path:f.name,size:f.content.length}));
+        }
+        if (a && resource.type==='Service' && resource.operations.includes('invoke')) {
+          item.tools=(a.upstream?.lastTools||[]).filter(t=>!a.upstream.tool||t.name===a.upstream.tool).map(t=>t.name);
+          item.invocation={tool:'invoke',id:resource.id,...(a.upstream&&!a.upstream.tool?{upstream_tool:'<tool-name>'}:{}),
+            arguments:'上游工具的业务参数。使用原有能力 ID 加载完整参数定义。'};
+        }
+        loaded.push(item);
+        continue;
+      }
       const a = getAbility(id);
       if (!a || !authorized(agent, a)) {
         loaded.push({ id, error: config.mcpHideUnauthorized ? 'not_found_or_unauthorized' : (a ? 'forbidden' : 'not_found') });
         continue;
       }
-      const d = detail(a);
-      loaded.push({ ...d, sites: siteSummariesFor(a.id) });
+      const d = detail(a, agent);
+      loaded.push({ ...d, sites: siteSummariesFor(a.id, agent) });
       logEvent({
         agentName: agent.name, agentId: agent.id, tokenId: token.id, action: 'load',
         name: a.name, result: `读取 v${a.version}${a.assets.length ? `，含 ${a.assets.length} 个资源` : ''}`,
@@ -392,6 +478,17 @@ async function callTool(ctx, name, args) {
   }
 
   if (name === 'invoke') {
+    if (typeof args.id==='string' && args.id.startsWith(catalogPrefix)) {
+      const resource=await findCatalogResource(agent,args.id);
+      if(!resource || !resource.operations.includes('invoke')) return textResult({status:'blocked',reason:'资源不存在或不可调用'},true);
+      if(resource.type==='Application') {
+        const input=args.arguments||{};
+        if(!hasOnlyFields(input,['args','input','input_task_id','request_id'])) return textResult('设备操作参数无效',true);
+        try { return textResult(await submitDeviceJob(agent.id,{...input,device_id:resource.device_id,tool_id:resource.native_id})); }
+        catch(e) { if(e instanceof HttpError && e.status<500) return textResult(e.message,true); throw e; }
+      }
+      args={...args,id:resource.native_id};
+    }
     const a = getAbility(args.id);
     if (!a) return textResult({ status: 'blocked', reason: '能力不存在' }, true);
     if (!authorized(agent, a) && config.mcpHideUnauthorized) {
@@ -413,7 +510,7 @@ async function callTool(ctx, name, args) {
   if (name === 'check_approval') {
     const id = String(args.approval_id || '');
     const ap = id.startsWith('sap_') ? getSiteApproval(id) : getApproval(id);
-    if (!ap || (ap.agentId && ap.agentId !== agent.id)) return textResult({ error: '审批请求不存在' }, true);
+    if (!ap || ap.agentId !== agent.id) return textResult({ error: '审批请求不存在' }, true);
     if (ap.status === 'pending' && ap.expiresAt < Date.now()) ap.status = 'expired';
     const label = { pending: '等待用户确认', approved: '已批准并执行', rejected: '用户已拒绝', expired: '已过期' }[ap.status] || ap.status;
     return textResult({ approval_id: ap.id, status: ap.status, label, result: ap.result || undefined });
@@ -421,7 +518,7 @@ async function callTool(ctx, name, args) {
 
   if (name === 'run_status') {
     const r = getRun(String(args.run_id || ''));
-    if (!r || (r.agentId && r.agentId !== agent.id)) return textResult({ error: '运行记录不存在' }, true);
+    if (!r || r.agentId !== agent.id) return textResult({ error: '运行记录不存在' }, true);
     return textResult({
       run_id: r.id, workflow: r.abilityName, status: r.status, error: r.error, started_at: r.startedAt, ms: r.ms,
       steps: r.steps.map((st) => ({ id: st.id, title: st.title, status: st.status, ms: st.ms, error: st.error, output: st.output?.slice(0, 4000) })),
@@ -454,7 +551,7 @@ async function callTool(ctx, name, args) {
   if (name === 'list_collections') {
     const access = agentAccessSummary(agent);
     return textResult({
-      collections: listCollections().map((c) => ({
+      collections: listCollections().filter(c=>agent.allRead || agent.collections?.includes(c.id)).map((c) => ({
         id: c.id,
         name: c.name,
         description: c.desc,
@@ -518,7 +615,7 @@ export async function handleMcp(req, res, url) {
             instructions:
               `这是「${ctx.agent.name}」接入的 Relay 个人能力库。当用户任务可能需要个人方法、模板、Skill 或外部工具时，`
               + '先调用 discover 查询，再通过 load / read_resource 加载内容，用 invoke 真实执行工具或工作流。'
-              + '需要在其他设备上处理文档时，用 device_tools 发现工具，relay_execute 提交，relay_observe 查看事件和产物，relay_interrupt 请求取消。现有 device_run 与 device_result 仍可使用。'
+              + '统一资源可通过 discover({unified:true}) 查找。设备任务由 execute 提交、observe 查看、interrupt 取消；transfer 跨设备交付文件，delegate 把给定文本交给已绑定的本机 Codex。现有 device_run 与 device_result 仍可使用。'
               + '需要用户已登录的网站（如小红书、GitHub 私有仓库）时，用 list_sites 查看可用账号，再用 site_read 读取页面。'
               + '遇到 needs_approval 时请告诉用户去 Relay 的「待确认」批准，再用 check_approval 获取结果。'
               + '只使用被授权的能力，不要臆造 Relay 中不存在的方法。',

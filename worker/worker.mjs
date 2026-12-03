@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pendingInbox, receiveTransfer, inboxReceipt, syncDirectory } from './inbox.mjs';
 import { openWakeChannel } from './wake-channel.mjs';
+import { workerInventory } from './inventory.mjs';
+import { nativePlist, plistAvailable, runNativePlist } from './native-plist.mjs';
 
 const toolId = /^[a-z][a-z0-9_.-]{0,63}$/;
 const mimeTypes = new Set(['text/plain', 'text/csv', 'application/json', 'image/svg+xml', 'image/png', 'application/pdf', 'application/octet-stream']);
@@ -28,11 +31,22 @@ export async function readConfig(file) {
   if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) || url.username || url.password ||
       url.search || url.hash || url.pathname !== '/') throw Error('Relay 地址须为 HTTPS 站点根地址，开发用 HTTP 仅允许回环地址。');
   if (typeof conf.token !== 'string' || !/^[a-zA-Z0-9_.~-]{16,512}$/.test(conf.token)) throw Error('设备令牌格式无效。');
-  if (!path.isAbsolute(conf.wasmtime) || !path.isAbsolute(conf.tools_dir)) throw Error('wasmtime 与 tools_dir 必须是绝对路径。');
-  await fs.access(conf.wasmtime, constants.X_OK);
-  if (!(await fs.stat(conf.wasmtime)).isFile() || !(await fs.stat(conf.tools_dir)).isDirectory()) throw Error('请检查 Wasmtime 程序与工具目录。');
+  if (conf.wasmtime!==undefined || conf.tools_dir!==undefined) {
+    if (typeof conf.wasmtime!=='string' || typeof conf.tools_dir!=='string' || !path.isAbsolute(conf.wasmtime) || !path.isAbsolute(conf.tools_dir)) {
+      throw Error('启用 WASI 时，wasmtime 与 tools_dir 都须为绝对路径。');
+    }
+    await fs.access(conf.wasmtime, constants.X_OK);
+    if (!(await fs.stat(conf.wasmtime)).isFile() || !(await fs.stat(conf.tools_dir)).isDirectory()) throw Error('请检查 Wasmtime 程序与工具目录。');
+  }
+  if (conf.codex!==undefined) {
+    if (typeof conf.codex!=='string' || !path.isAbsolute(conf.codex)) throw Error('codex 必须是本机可执行程序的绝对路径。');
+    await fs.access(conf.codex,constants.X_OK);
+    if (!(await fs.stat(conf.codex)).isFile()) throw Error('codex 路径必须为程序文件。');
+  }
+  if (conf.native_plist !== undefined && typeof conf.native_plist !== 'boolean') throw Error('native_plist 须为布尔值。');
   const instance = digest(url.origin + '\n' + conf.token).slice(0,24);
-  return { origin: url.origin, token: conf.token, wasmtime: conf.wasmtime, toolsDir: conf.tools_dir,
+  return { origin: url.origin, token: conf.token, nativePlist:conf.native_plist===true, shareInventory:conf.share_inventory===true, wasmtime: conf.wasmtime, codex:conf.codex, toolsDir: conf.tools_dir,
+    inbox: path.join(path.dirname(path.resolve(file)), 'inbox-' + instance),
     outbox: path.join(path.dirname(path.resolve(file)), 'pending-' + instance) };
 }
 
@@ -113,12 +127,18 @@ export async function discover(dir) {
   for (const entry of entries.sort((a,b)=>a.name.localeCompare(b.name))) {
     if (!entry.isFile() || !entry.name.endsWith('.wasm')) continue;
     const id = entry.name.slice(0, -5);
-    if (!toolId.test(id)) continue;
+    if (!toolId.test(id) || id==='codex.text') continue;
     try { map.set(id, await moduleTool(dir,id)); }
     catch { continue; } // A partially installed or invalid module is not advertised.
     if (map.size >= 32) break;
   }
   return map;
+}
+
+async function availableTools(conf) {
+  const tools = conf.toolsDir ? await discover(conf.toolsDir) : new Map();
+  if (conf.nativePlist && await plistAvailable()) tools.set(nativePlist.id,nativePlist);
+  return tools;
 }
 
 export async function runTool(runtime, tool, args, input, signal) {
@@ -188,7 +208,7 @@ async function call(conf, action, data, signal) {
   let received = 0;
   for await (const chunk of response.body) {
     received += chunk.length;
-    if (received > 256 * 1024) throw Error('Relay 响应过大');
+    if (received > (action==='poll' && data.transfer ? 1450 : 256) * 1024) throw Error('Relay 响应过大');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -240,17 +260,45 @@ export async function tick(conf) {
   for (const entry of await fs.readdir(conf.outbox)) {
     if (/^[0-9a-f]{64}\.json$/.test(entry)) await deliver(conf,path.join(conf.outbox,entry));
   }
-  const tools = await discover(conf.toolsDir);
-  const {job} = await call(conf,'poll',{control:true,tools:[...tools.values()].map(({id,description})=>({id,description}))});
+  if (conf.inbox) {
+    for (const receipt of await pendingInbox(conf.inbox)) await deliver(conf,receipt);
+  }
+  const tools = await availableTools(conf);
+  const {job} = await call(conf,'poll',{inventory:await workerInventory(conf),control:true,transfer:!!conf.inbox,codex_text:!!conf.codex,tools:[...tools.values()].map(({id,description,provider})=>provider ? {id,description,provider} : {id,description})});
   if (!job) return false;
   if (typeof job.task_id !== 'string' || !job.task_id || job.task_id.length>128) throw Error('Relay 任务 ID 无效');
+  if (job.kind==='artifact.transfer') {
+    if (!conf.inbox) throw Error('设备收件箱尚未配置');
+    let receipt;
+    try { receipt = await receiveTransfer(conf.inbox,job); }
+    catch(e) {
+      const error=e.code?'收件箱未能完成文件写入':e.message.slice(0,160);
+      await deliver(conf,await saveReceipt(conf,{task_id:job.task_id,error}));
+      return true;
+    }
+    // The inbox marker survives a crash between publication and delivery; saveReceipt
+    // also supports the idempotent case in which the original marker was acknowledged.
+    await syncDirectory(conf.inbox);
+    await deliver(conf,await saveReceipt(conf,receipt));
+    await fs.rm(inboxReceipt(conf.inbox,job.task_id),{force:true});
+    return true;
+  }
   let result;
   const controller = new AbortController();
   const stopMonitoring = monitorCancellation(conf,job,controller);
   try {
-    const tool = tools.get(job.tool_id);
-    if (!tool) throw Error('设备上没有此工具');
-    result = {task_id:job.task_id,output:await runTool(conf.wasmtime,tool,job.args,job.input,controller.signal)};
+    if (job.codex_text===true) {
+      if (!conf.codex || job.tool_id!=='codex.text' || job.args?.length!==1) throw Error('设备尚未启用此文本委派');
+      const {runCodexText}=await import('./codex-delegate.mjs');
+      result={task_id:job.task_id,output:await runCodexText(conf.codex,job.args[0],job.input,controller.signal)};
+    } else {
+      const tool = tools.get(job.tool_id);
+      if (!tool) throw Error('设备上没有此工具');
+      const output = tool.id===nativePlist.id
+        ? await runNativePlist(job.args,job.input,controller.signal)
+        : await runTool(conf.wasmtime,tool,job.args,job.input,controller.signal);
+      result = {task_id:job.task_id,output};
+    }
   } catch(e) {
     result = controller.signal.aborted ? {task_id:job.task_id,cancelled:true} : {task_id:job.task_id,error:e.code ? '设备未能准备本次隔离执行环境' : e.message.replace(/[\x00-\x1f\x7f]/g,' ').slice(0,160)};
   } finally { stopMonitoring(); }
@@ -264,8 +312,8 @@ async function main() {
   if (!['run','check'].includes(op) || !file) throw Error('用法：node worker/worker.mjs run|check CONFIG.json');
   const conf = await readConfig(file);
   if (op === 'check') {
-    const tools = await discover(conf.toolsDir);
-    console.log(JSON.stringify({origin:conf.origin,tools:[...tools.keys()]},null,2));
+    const tools = await availableTools(conf);
+    console.log(JSON.stringify({origin:conf.origin,tools:[...tools.keys()],inbox:conf.inbox},null,2));
     return;
   }
   process.once('SIGINT',()=>process.exit(0));

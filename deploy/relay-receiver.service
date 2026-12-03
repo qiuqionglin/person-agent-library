@@ -1,0 +1,28 @@
+[Unit]
+Description=Relay file receiver
+After=network-online.target relay.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+UMask=0077
+StateDirectory=relay-receiver
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/relay-receiver
+ExecStart=/usr/bin/node /opt/relay/worker/worker.mjs run /var/lib/relay-receiver/config.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/relay -/etc/relay -/opt/relay/.git
+ReadWritePaths=/var/lib/relay-receiver
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

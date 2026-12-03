@@ -66,3 +66,25 @@ node scripts/worker-channel-check.mjs "/absolute/path/to/wasmtime"
 ```
 
 测试启动本机回环 HTTP 服务和实际 Wasmtime，验证文件权限、WASI 参数、环境与文件隔离、结果哈希、503 恢复以及不重复执行的结果重投递。
+
+## 跨设备收件箱
+
+只用来收件的设备可配置 `origin`、`token` 两项。Worker 通过 `device_tools` 发布 `transfer_supported` 状态；把 `wasmtime` 与 `tools_dir` 成对配置可同时提供 WASI 文档工具。
+
+使用 `transfer({source_task_id,target:{device_id},idempotency_key})` 将已成功任务的原件送到同一 Agent 绑定的另一台设备。每份文件最大 1 MiB，可交付 PDF、图片、二进制等已支持的产物。通过 `observe({task_id})` 查看收件回执、SHA-256 与相对收件路径。所有者在目标设备运行 `node worker/worker.mjs check "/绝对路径/config.json"` 即可查看本机收件箱的绝对位置。
+
+文件落在与配置相邻的 `inbox-<绑定标识>/<任务 ID>/<文件名>`，权限为 0600。Worker 校验文件、原子发布文件与待确认回执，重连后补传回执。已派发的传输须核对收件状态，回执超时显示 `unconfirmed`；排队中的传输可取消。收件箱最多存放 128 份交付，文件保留到用户自行整理，服务器的临时结果按 24 小时保留。
+
+## 本机软件与 MCP 服务发现
+
+在本机 Worker 配置中添加 `"share_inventory": true`，重启 Worker 后，在网站的「资源」页面按设备查看。Mac 会读取标准应用目录中的应用显示名称，以及 Codex 配置中显式声明的 MCP 服务名称。应用目录和配置约每分钟刷新。绑定到这台设备的 Agent 可用 `discover({unified:true,resource_types:["Application","Service"]})` 查看同一份目录。
+
+资源的 `operations` 字段列出可用操作。只有 `load` 的条目可查看名称和来源；已登记并可运行的工具还列出 `invoke` 或 `execute`。将本机开关设为 `false` 并重启后，下一次成功心跳会清除服务端保存的软件和服务名称。
+
+## macOS 属性列表转换
+
+在设备配置加入 `"native_plist": true` 后，Worker 会在有系统 `/usr/bin/plutil` 的 Mac 上发布 `macos:plutil`。这个工具将标准输入中的 JSON 对象或数组转换成 `document.plist`。
+
+通过 `execute` 指定 `action.type` 为 `native.plist`、`action.id` 为 `macos:plutil`。可传空参数数组生成 XML，或传 `["binary1"]` 生成二进制。用 `observe` 读取任务状态，使用 `transfer` 将产物发送至另一台已绑定的设备。
+
+本机回归检查为 `node scripts/native-plist-check.mjs`。它启动一个临时 Relay 和两个独立设备身份，检查 Mac 生成的两种属性列表，以及目标设备收件箱中的二进制内容。

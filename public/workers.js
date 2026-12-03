@@ -1,6 +1,6 @@
 const taskLabels = {
   queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败',
-  cancelling: '等待设备确认停止', expired: '已过期', interrupted: '已中断', cancelled: '已取消',
+  unconfirmed: '等待核实收件回执', cancelling: '等待设备确认停止', expired: '已过期', interrupted: '已中断', cancelled: '已取消',
 };
 
 export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText, confirmAsk, owner }) {
@@ -12,7 +12,7 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
   }
 
   root.innerHTML = `<header class="page-head"><div><h1>设备与工具</h1>
-    <p>让指定 Agent 使用设备上安装的 WASI 工具处理文档，每个任务可输入 32 KiB 文本，取回最多 1 MiB 的文件。</p></div>
+    <p>查看设备提供的工具、连接状态和已交付的文件。</p></div>
     <div class="actions"><button class="btn" data-refresh>${ic('refresh')} 刷新</button>
     <button class="btn primary" data-register>${ic('plus')} 绑定设备</button></div></header>
     <p role="status" class="muted" data-feedback>正在读取设备…</p><div data-list></div>`;
@@ -23,6 +23,9 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
   let agents = [], devices = [];
   let request = 0;
   const expanded = new Set();
+  let revealId;
+  try { revealId = decodeURIComponent(location.hash.split('/')[1] || ''); } catch { revealId = ''; }
+  if (revealId) expanded.add(revealId);
 
   function taskUrl(id) { return '/workers/' + encodeURIComponent(id) + '/tasks'; }
 
@@ -73,9 +76,9 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
           list.append(item);
         }
         after = view.next_cursor;
-        status.textContent = '';
-        if (['queued','running','cancelling'].includes(state)) {
-          timer = setTimeout(() => void observe(generation), 2000);
+        status.textContent = view.delivery ? '设备收件箱 · '+view.delivery.inbox_path : '';
+        if (['queued','running','cancelling','unconfirmed'].includes(state)) {
+          timer = setTimeout(() => void observe(generation), state==='unconfirmed'?8000:2000);
         }
       } catch (error) { if (row.isConnected && generation === serial) status.textContent = error.message; }
     }
@@ -144,11 +147,15 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
         ${disabled ? '' : '<button class="btn danger small" data-revoke>撤销绑定</button>'}</div>
         ${disabled ? '' : `<div class="worker-tools"><h3>设备工具</h3>
         ${tools.length ? '<ul>' + tools.map(t => `<li><code>${esc(t.id)}</code> ${esc(t.description || '')}</li>`).join('') + '</ul>' :
-          '<p class="muted">等待 Worker 上报工具。请在设备工具目录中放入 WASI 模块并启动 Worker。</p>'}</div>
+          '<p class="muted">此设备尚未上报可执行的文档工具。</p>'}</div>
         <details data-tasks><summary>最近任务与文件</summary><div data-task-list></div></details>`}</article>`;
     }).join('');
     for (const card of list.querySelectorAll('[data-device]')) {
       const device = devices.find(d => d.id === card.dataset.device);
+      if (device.id === revealId) {
+        card.scrollIntoView({block:'nearest'});
+        revealId = '';
+      }
       const details = card.querySelector('[data-tasks]');
       if (details) {
         details.ontoggle = () => {
@@ -194,7 +201,8 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
     modal('连接设备', '将设备密钥保存在这台设备上。关闭后只能重新绑定获取新密钥。', `
       <div class="formfield"><label for="new-worker-token">设备密钥</label>
         <input id="new-worker-token" type="password" autocomplete="off" spellcheck="false" readonly></div>
-      <p>在 Mac 上复制配置模板并保存为 <code>config.json</code>，将其中的两个路径换成本机 Wasmtime 程序和工具目录的绝对路径，设置文件权限为 <code>0600</code>。</p>
+      <p>在 Mac 上复制配置模板，保存为 <code>config.json</code> 并将文件权限设为 <code>0600</code>。此配置可直接接收文件。</p>
+      <p>如需启用系统属性列表转换，请添加 <code>"native_plist": true</code>。使用 WASI 工具时，再填写 <code>wasmtime</code> 与 <code>tools_dir</code> 的本机绝对路径。</p>
       <p>在项目根目录运行 <code>worker/install-macos.sh /绝对路径/config.json</code>，Worker 将随用户登录启动。</p>
       <p>设备上线后，用「${esc(agent.name)}」连接 Relay，调用 <code>device_tools</code> 即可查看工具。</p>`,
       '<button class="btn" data-close="1">完成</button><button class="btn" id="worker-copy-token">复制密钥</button><button class="btn primary" id="worker-copy-config">复制配置模板</button>');
@@ -202,7 +210,7 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
     input.value = device.token;
     document.querySelector('#worker-copy-token').onclick = () => void copyText(input.value);
     document.querySelector('#worker-copy-config').onclick = () => void copyText(JSON.stringify({
-      origin: location.origin, token: input.value, wasmtime: '/绝对路径/wasmtime', tools_dir: '/绝对路径/tools',
+      origin: location.origin, token: input.value,
     }, null, 2));
   }
 

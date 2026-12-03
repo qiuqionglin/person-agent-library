@@ -17,6 +17,22 @@ https://github.com/user-attachments/assets/65d27713-cf4a-40f5-bc13-f3fe526960ca
 
 ---
 
+## 统一资源目录与任务委派（2.2.0-alpha.1）
+
+打开「统一资源」按类型、名称或状态查找资源。设备、Agent、应用、服务、项目、Skill、知识、Prompt 和 Workflow 各有稳定的资源 ID。调用者只看到自己有权发现的资源。原接口继续返回已有的数据结构；MCP 客户端显式传入 `discover({unified:true, query:"..."})` 可获取统一目录，也可按 `resource_types` 过滤。返回条目的 `operations` 表明可执行的动作。`load` 可读取资源说明，`invoke` 沿用授权工具及绑定的上游 MCP。仅被设备发现的软件会标为「已发现」。
+
+| 接口 | 行为 |
+| --- | --- |
+| `execute` / `observe` / `interrupt` | 对已有设备任务使用统一名称。原 `device_*` 与 `relay_*` 工具继续支持。记录页可查设备、事件和产物 |
+| `delegate` | 在本机已启用 Codex 的设备上执行 `summary` 或 `action_items`。参数为 `{target:{device_id},task,text,idempotency_key}`。最多 8 KiB 的原文交给该设备配置的模型提供方，返回可查询、可取消的任务 ID |
+| `transfer` | `{source_task_id,target:{device_id},idempotency_key}` 把成功任务的文件实际送入另一台已授权设备的收件箱。目的端验字节数和 SHA-256，原子保存到专用目录后再发回执；可用 `observe` 核对结果 |
+
+**本机配置。** 在设备私有配置中，可用 `share_inventory: true` 发布本机可发现的应用和 Codex MCP 服务名称。只上传名称和类型。需要 Codex 文本委派时，设置 `codex` 为已登录 Codex 的绝对可执行路径。Worker 为每项委派创建独立线程，固定初始化完成后，再用 app-server 的 `thread/sample` 处理提交的文本。工具调用样本会结束任务，原文不会作为可执行的 Codex turn 重试。需要支持该协议的本机 Codex 版本。
+
+macOS 可另外开启 `native_plist: true` 使用系统自带的 `plutil` 处理 JSON。它只接收内联数据，输出 XML 或二进制 plist。通过设备发现结果查看可调用的资源 ID。网页与桌面工具的实际调用权由各自绑定的能力决定。
+
+Linux 接收设备只需 Node.js、Relay 地址和设备令牌。示例 [relay-receiver.service](deploy/relay-receiver.service) 使用 `/var/lib/relay-receiver/config.json`，配置文件应由服务用户持有且权限为 0600。「记录」页将任务、设备、事件、产物下载和已有使用记录放在一起。设备上的收件文件独立于服务器 24 小时的任务结果保留期。
+
 ## 跨设备任务与产物（2.1.0-alpha.1）
 
 在网页的「设备与工具」中，所有者可以把一台安装了 Worker 的 Mac 绑定给指定 Agent。该 Agent 在任意电脑通过同一个 `/mcp` 查询设备、提交转换任务、取回文件。设备上线后会自动发现工具目录中新增的 WASI Preview 1 命令模块。软件包无需专用 Relay 插件或重新部署服务器。

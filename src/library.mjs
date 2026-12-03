@@ -346,14 +346,14 @@ export function searchAbilities(agent, query, { collectionId = null, kind = null
   return results.slice(0, limit).map((r) => ({ ability: r.ability, score: Math.round(r.score * 100) / 100 }));
 }
 
-export function summary(a) {
+export function summary(a, agent) {
   const mode = executionMode(a);
   return {
     id: a.id,
     name: a.name,
     kind: a.kind,
     description: a.desc,
-    collections: a.collectionIds.map((id) => getCollection(id)?.name).filter(Boolean),
+    collections: a.collectionIds.filter(id=>!agent||agent.allRead||agent.collections?.includes(id)).map((id) => getCollection(id)?.name).filter(Boolean),
     assets: a.assets.map((x) => x.name),
     executable: mode === 'mcp' || mode === 'http' || mode === 'workflow',
     ready: a.ready,
@@ -397,22 +397,23 @@ export function invocationSpec(a) {
   return undefined;
 }
 
-export function detail(a) {
+export function detail(a, agent) {
   return {
-    ...summary(a),
+    ...summary(a, agent),
     content: a.body,
     source: a.source,
     ...(a.document ? { document: { name: a.document.name, size: a.document.size, available: hasOriginal(a.document), uri: originalUri(a), preview: previewKind(a.document) } } : {}),
     requirements: a.deps,
     enabled: a.enabled,
     updatedAt: a.updatedAt,
-    invocation: invocationSpec(a),
+    invocation: !agent || a.kind==='Prompt' || execAllowed(agent,a) ? invocationSpec(a) : undefined,
   };
 }
 
-export function siteSummariesFor(abilityId) {
+export function siteSummariesFor(abilityId, agent) {
   const out = [];
   for (const s of db.db[tables.SITES]) {
+    if (agent && !s.accounts?.some(a=>a.grants?.includes(agent.id))) continue;
     if ((s.links || []).includes(abilityId)) out.push({ id: s.id, name: s.name, url: s.url });
   }
   return out;

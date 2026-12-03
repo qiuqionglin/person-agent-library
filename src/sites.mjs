@@ -8,7 +8,7 @@ import { uid, iso, HttpError } from './util.mjs';
 import { unseal, redact, secretValues } from './secrets.mjs';
 import { safeFetch, htmlToText } from './net.mjs';
 import { browsePage, siteDomain, hostAllowed, checkSession } from './browser.mjs';
-import { getSite, checkSiteOperation, setAccountState } from './library.mjs';
+import { getSite, checkSiteOperation, setAccountState, authorized } from './library.mjs';
 
 const SITE_APPROVALS = 'siteApprovals';
 if (!Array.isArray(db.db[SITE_APPROVALS])) db.db[SITE_APPROVALS] = [];
@@ -29,7 +29,7 @@ export function sitesForAgent(agent) {
         mode: a.mode,
         scope: a.mode === 'public' ? 'read' : a.scope,
         status: a.state === 'active' ? (a.mode === 'device' && !a.devicePolicyHash ? '待绑定 Mac' : '可用') : a.state === 'expired' ? '登录已过期' : '未连接',
-        linked_abilities: (s.links || []).map((id) => db.db[tables.ABILITIES].find((x) => x.id === id && !x.deletedAt)?.name).filter(Boolean),
+        linked_abilities: (s.links || []).map((id) => db.db[tables.ABILITIES].find((x) => x.id === id && authorized(agent,x))?.name).filter(Boolean),
       });
     }
   }
