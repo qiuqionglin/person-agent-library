@@ -7,6 +7,14 @@ Claude Code、Codex、Cursor 这些助手通过一个地址就能用上；你在
 
 你可以把它理解成「给 AI 助手用的个人工具箱」：整理一次，以后每个助手都能用；换助手不用重新教一遍。
 
+## 讲解视频
+
+这段 2 分 44 秒的演示从上传一份项目交接清单开始，依次展示文档预览、助手授权、数据存放位置和部署步骤。视频带中文字幕，点播放器的音量图标可开启中文旁白。
+
+https://github.com/user-attachments/assets/65d27713-cf4a-40f5-bc13-f3fe526960ca
+
+[下载视频（MP4）](docs/media/person-agent-library-guide-zh-CN.mp4?raw=true) · [下载中文字幕（SRT）](docs/media/person-agent-library-guide-zh-CN.srt?raw=true)
+
 ---
 
 ## 三种用法
