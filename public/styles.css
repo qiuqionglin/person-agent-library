@@ -805,6 +805,10 @@ input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;flex-shri
 .worker-tools li,.worker-task{overflow-wrap:anywhere}
 .worker-item details{border-top:1px solid var(--line);padding-top:12px}
 .worker-item summary{cursor:pointer}
-.worker-task{padding:10px 0;border-bottom:1px solid var(--line-2)}
+.worker-task{display:block;padding:10px 0;border-bottom:1px solid var(--line-2)}
+.worker-task-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.worker-task [hidden]{display:none}
+.worker-task details{border:0;padding-top:5px}
+.worker-task ol{margin:6px 0;padding-inline-start:22px}
 .worker-task:last-child{border-bottom:0}
 @media(max-width:600px){.worker-task,.worker-line{align-items:flex-start;flex-wrap:wrap}}

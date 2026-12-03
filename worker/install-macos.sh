@@ -14,6 +14,8 @@ label=com.qiuqionglin.relay-document-worker
 plist="$HOME/Library/LaunchAgents/$label.plist"
 domain="gui/$(id -u)"
 mkdir -p "$base/app" "$HOME/Library/LaunchAgents"
+cp "$src/wake-channel.mjs" "$base/app/wake-channel.mjs.new"
+mv "$base/app/wake-channel.mjs.new" "$base/app/wake-channel.mjs"
 cp "$src/worker.mjs" "$base/app/worker.mjs.new"
 mv "$base/app/worker.mjs.new" "$base/app/worker.mjs"
 /usr/bin/python3 - "$plist" "$label" "$node_path" "$base" "$config" <<'PY'

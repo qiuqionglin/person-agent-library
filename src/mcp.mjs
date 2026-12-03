@@ -11,11 +11,13 @@ import {
 import { executeAbility, getApproval } from './executor.mjs';
 import { getRun } from './workflow.mjs';
 import { sitesForAgent, siteRead, siteFetch, getSiteApproval } from './sites.mjs';
-import { listDeviceTools, submitDeviceJob, getDeviceJob } from './worker-jobs.mjs';
+import {
+  listDeviceTools, submitDeviceJob, getDeviceJob, observeDeviceJob, interruptDeviceJob,
+} from './worker-jobs.mjs';
 import { HttpError, tokenize } from './util.mjs';
 
 const PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = { name: 'relay', version: '2.0.0' };
+const SERVER_INFO = { name: 'relay', version: config.release };
 
 function originalResource(a) {
   return { uri: originalUri(a), mimeType: originalMime(a.document), blob: originalBase64(a.document) };
@@ -163,16 +165,17 @@ const TOOLS = [
   {
     name: 'device_run',
     title: '在设备上处理文档',
-    description: '在所选设备运行 device_tools 列出的工具。输入为 UTF-8 文本，参数作为独立字符串传入 WASI 模块；工具从标准输入读取文本、向标准输出生成文件。可用 --help 查询支持的参数。重试同一任务请沿用 request_id 和原参数。用 device_result 查看进度并领取文件。',
+    description: '在所选设备运行 device_tools 列出的工具。input 为 UTF-8 文本，也可使用 input_task_id 引用当前 Agent 已获授权的文本产物。两种输入择一。可用 --help 查看用法。重试沿用 request_id 和原参数。用 device_result 查看进度及领取文件。',
     inputSchema: {
       type: 'object',
       properties: {
         device_id: { type: 'string' }, tool_id: { type: 'string' },
         args: { type: 'array', items: { type: 'string' }, description: '传给工具的参数列表，无参数传空数组' },
         input: { type: 'string', description: 'UTF-8 文本，最大 32 KiB；查看帮助时可传空字符串' },
+        input_task_id: { type: 'string', description: '作为输入的已成功设备任务，产物须为最多 32 KiB 的 UTF-8 文本、CSV 或 JSON' },
         request_id: { type: 'string', description: '本次任务的唯一标识，同一次重试使用相同值' },
       },
-      required: ['device_id', 'tool_id', 'args', 'input', 'request_id'],
+      required: ['device_id', 'tool_id', 'args', 'request_id'],
       additionalProperties: false,
     },
   },
@@ -186,7 +189,61 @@ const TOOLS = [
       required: ['task_id'], additionalProperties: false,
     },
   },
+  {
+    name: 'relay_execute',
+    title: '提交设备任务',
+    description: '在已绑定设备上异步运行已登记的 WASI 文档工具。device_tools 返回可用动作 ID。输入为 UTF-8 文本，同一请求重试沿用幂等键和原参数。返回 task_id 和 state。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'object', properties: { device_id: { type: 'string' } },
+          required: ['device_id'], additionalProperties: false,
+        },
+        action: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', enum: ['wasi.run'] },
+            id: { type: 'string', description: '设备上登记的工具 ID' },
+            args: { type: 'array', maxItems: 16, items: { type: 'string' } },
+            input: { type: 'string', description: '最多 32 KiB UTF-8 文本，默认空文本' },
+            input_task_id: { type: 'string', description: '引用同一 Agent 已获授权的文本产物作为输入，可来自另一台设备。与 input 互斥。' },
+          },
+          required: ['type', 'id'], not: {required:['input','input_task_id']}, additionalProperties: false,
+        },
+        idempotency_key: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' },
+      },
+      required: ['target', 'action', 'idempotency_key'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'relay_observe',
+    title: '查看任务事件',
+    description: '查看当前状态、文件引用和 after 游标之后的有序事件。首次使用 after=0，后续使用上次返回的 next_cursor。终态与文件引用可以重复读取。',
+    inputSchema: {
+      type: 'object',
+      properties: { task_id: { type: 'string' }, after: { type: 'integer', minimum: 0 } },
+      required: ['task_id'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'relay_interrupt',
+    title: '取消设备任务',
+    description: '请求取消当前 Agent 的任务。已派发的任务可能先返回 cancelling，使用 relay_observe 等待设备报告终态。',
+    inputSchema: {
+      type: 'object', properties: { task_id: { type: 'string' } },
+      required: ['task_id'], additionalProperties: false,
+    },
+  },
 ];
+
+function deviceOutputUri(id) {
+  return 'relay://device-jobs/' + encodeURIComponent(id) + '/output';
+}
+
+function hasOnlyFields(value, fields) {
+  return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
+}
 
 function textResult(obj, isError = false) {
   return {
@@ -206,17 +263,41 @@ function unauthorized(res) {
 async function callTool(ctx, name, args) {
   const { agent, token } = ctx;
 
-  if (name === 'device_tools' || name === 'device_run' || name === 'device_result') {
+  if (['device_tools','device_run','device_result','relay_execute','relay_observe','relay_interrupt'].includes(name)) {
     try {
       if (name === 'device_tools') return textResult(await listDeviceTools(agent.id));
-      if (name === 'device_run') return textResult(await submitDeviceJob(agent.id, args));
+      if (name === 'device_run') {
+        if (Object.hasOwn(args, 'input') === Object.hasOwn(args, 'input_task_id')) return textResult('请选择 input 或 input_task_id 其中一种输入。', true);
+        return textResult(await submitDeviceJob(agent.id, args));
+      }
+      if (name === 'relay_execute') {
+        const { target, action, idempotency_key } = args;
+        if (!hasOnlyFields(args, ['target','action','idempotency_key']) || !hasOnlyFields(target, ['device_id']) ||
+            !hasOnlyFields(action, ['type','id','args','input','input_task_id']) || action.type !== 'wasi.run') {
+          return textResult('请选择目标设备并提交 wasi.run 类型的文档动作。', true);
+        }
+        const request = { device_id: target.device_id, tool_id: action.id, args: action.args, request_id: idempotency_key };
+        if (Object.hasOwn(action, 'input')) request.input = action.input;
+        if (Object.hasOwn(action, 'input_task_id')) request.input_task_id = action.input_task_id;
+        return textResult(await submitDeviceJob(agent.id, request));
+      }
+      if (name === 'relay_observe') {
+        if (!hasOnlyFields(args, ['task_id','after'])) return textResult('任务事件查询参数无效', true);
+        const observation = await observeDeviceJob(agent.id, args.task_id, args.after);
+        if (!observation.output) return textResult(observation);
+        return textResult({ ...observation, output: { ...observation.output, resource_uri: deviceOutputUri(args.task_id) } });
+      }
+      if (name === 'relay_interrupt') {
+        if (!hasOnlyFields(args, ['task_id'])) return textResult('任务取消参数无效', true);
+        return textResult(await interruptDeviceJob(agent.id,args.task_id));
+      }
       if (args.include_data !== undefined && typeof args.include_data !== 'boolean') {
         return textResult('include_data 必须是布尔值', true);
       }
       const job = await getDeviceJob(agent.id, args.task_id);
       if (!job.output) return textResult(job);
       const { data_base64, ...file } = job.output;
-      const resource_uri = 'relay://device-jobs/' + encodeURIComponent(job.task_id) + '/output';
+      const resource_uri = deviceOutputUri(job.task_id);
       const output = { ...file, size_bytes: Buffer.byteLength(data_base64, 'base64'), resource_uri };
       if (args.include_data === true) output.data_base64 = data_base64;
       return textResult({ ...job, output });
@@ -437,7 +518,7 @@ export async function handleMcp(req, res, url) {
             instructions:
               `这是「${ctx.agent.name}」接入的 Relay 个人能力库。当用户任务可能需要个人方法、模板、Skill 或外部工具时，`
               + '先调用 discover 查询，再通过 load / read_resource 加载内容，用 invoke 真实执行工具或工作流。'
-              + '需要在其他设备上处理文档时，用 device_tools 发现已授权工具，再用 device_run 提交和 device_result 取回文件。'
+              + '需要在其他设备上处理文档时，用 device_tools 发现工具，relay_execute 提交，relay_observe 查看事件和产物，relay_interrupt 请求取消。现有 device_run 与 device_result 仍可使用。'
               + '需要用户已登录的网站（如小红书、GitHub 私有仓库）时，用 list_sites 查看可用账号，再用 site_read 读取页面。'
               + '遇到 needs_approval 时请告诉用户去 Relay 的「待确认」批准，再用 check_approval 获取结果。'
               + '只使用被授权的能力，不要臆造 Relay 中不存在的方法。',

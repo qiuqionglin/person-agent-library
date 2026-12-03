@@ -13,7 +13,7 @@ Object.assign(process.env, { DATA_DIR:dir, APP_ORIGIN:'http://localhost', PUBLIC
   OWNER_EMAIL:'owner@example.test', OWNER_PASSWORD:password, RELAY_GIT_REPO:'',
   WORKFLOW_SCHEDULER:'0', ACCESS_LOG:'0', DEMO:'0', SEED:'0' });
 const { createServer } = await import('../src/server.mjs');
-const { createUser } = await import('../src/auth.mjs');
+const { createUser, issueAccessToken } = await import('../src/auth.mjs');
 const { db } = await import('../src/store.mjs');
 const { getDeviceJob, submitDeviceJob, listDeviceTools, authenticateWorker } = await import('../src/worker-jobs.mjs');
 db.db.agents.push({id:'agent-testa',name:'A',exec:[]},{id:'agent-testb',name:'B',exec:[]});
@@ -94,6 +94,71 @@ try {
   const tasksList=await (await request(owner+'/'+id+'/tasks',null,admin)).json();
   assert.equal(tasksList.tasks[0].filename,'test.txt');
   assert.ok(!JSON.stringify(tasksList).includes(output.data_base64));
+
+  const headersForAgent = id => ({ authorization:'Bearer '+issueAccessToken(db.db.agents.find(a => a.id === id)).token });
+  const agentAuth = headersForAgent(agent);
+  const otherAuth = headersForAgent(other);
+  async function call(name, args, headers=agentAuth, expectError=false) {
+    const response = await request('/mcp', {jsonrpc:'2.0', id:1, method:'tools/call', params:{name, arguments:args}}, headers);
+    const envelope = await response.json();
+    assert.ok(envelope.result, JSON.stringify(envelope.error));
+    assert.equal(!!envelope.result.isError,expectError,JSON.stringify(envelope.result));
+    return expectError ? null : JSON.parse(envelope.result.content[0].text);
+  }
+  const observed = await call('relay_observe', {task_id});
+  assert.equal(observed.state, 'succeeded');
+  assert.equal(observed.output.resource_uri, 'relay://device-jobs/'+task_id+'/output');
+  assert.equal(observed.output.size_bytes,bytes.length);
+  const unchanged = await call('relay_observe', {task_id,after:observed.next_cursor});
+  assert.deepEqual(unchanged.events,[]);
+  assert.equal(unchanged.next_cursor,observed.next_cursor);
+  await call('relay_observe', {task_id,after:-1},agentAuth,true);
+  await call('relay_observe', {task_id},otherAuth,true);
+  const params={target:{device_id:id},action:{type:'wasi.run',id:tools[0].id},idempotency_key:'cancel-v2'};
+  const destination=await (await request(owner,{name:'Output consumer',agent_id:agent},admin)).json();
+  const destinationAuth={authorization:'Bearer '+destination.token};
+  await request(poll,{tools},destinationAuth);
+  const handoff={target:{device_id:destination.id},action:{type:'wasi.run',id:tools[0].id,input_task_id:task_id},idempotency_key:'handoff'};
+  await call('relay_execute',{...handoff,action:{...handoff.action,input:''}},agentAuth,true);
+  const forwarded=await call('relay_execute',handoff);
+  assert.deepEqual(forwarded,await call('device_run',{
+    device_id:destination.id,tool_id:tools[0].id,request_id:'handoff',args:[],input_task_id:task_id,
+  }));
+  const forwardedJob=(await (await request(poll,{tools},destinationAuth)).json()).job;
+  assert.equal(forwardedJob.input,bytes.toString());
+  assert.equal(forwardedJob.task_id,forwarded.task_id);
+  await request(result,{task_id:forwarded.task_id,output},destinationAuth);
+  await request(owner+'/'+destination.id+'/revoke',{},admin);
+  await call('relay_execute', {...params,action:{...params.action,type:'unknown'}},agentAuth,true);
+  await call('relay_execute', {...params,mode:'unsupported'},agentAuth,true);
+  const queued=await call('relay_execute',params);
+  assert.deepEqual(queued,await call('device_run',{device_id:id,tool_id:tools[0].id,args:[],input:'',request_id:'cancel-v2'}));
+  const taskPath=owner+'/'+id+'/tasks/'+queued.task_id;
+  assert.equal((await request(taskPath+'/events',null,member)).status,403);
+  assert.equal((await request(owner+'/'+extra.id+'/tasks/'+queued.task_id+'/events',null,admin)).status,404);
+  assert.equal((await request(taskPath+'/events?after=abc',null,admin)).status,400);
+  assert.equal((await request(taskPath+'/interrupt',{},member)).status,403);
+  assert.equal((await request(taskPath+'/archive',{},member)).status,403);
+  assert.equal((await request(taskPath+'/archive',{},{...admin,origin:'https://another-origin.test'})).status,403);
+  await call('relay_interrupt',{task_id:queued.task_id},otherAuth,true);
+  const ownerInterrupt=await (await request(taskPath+'/interrupt',{},admin)).json();
+  assert.equal(ownerInterrupt.state,'cancelled');
+  assert.equal((await call('relay_interrupt',{task_id:queued.task_id})).state,'cancelled');
+  const ownerEvents=await (await request(taskPath+'/events?after=0',null,admin)).json();
+  assert.deepEqual(ownerEvents.events.map(e=>e.state),['queued','cancelled']);
+  const active=await call('relay_execute',{...params,idempotency_key:'cancel-running'});
+  const picked=await (await request(poll,{tools,control:true},auth)).json();
+  assert.equal(picked.job.task_id,active.task_id);
+  const readControl=credential=>request('/api/worker/control',{task_id:active.task_id},credential);
+  assert.equal((await readControl(admin)).status,401);
+  assert.equal((await readControl(otherDevice)).status,404);
+  assert.equal((await (await readControl(auth)).json()).cancel,false);
+  assert.equal((await call('relay_interrupt',{task_id:active.task_id})).state,'cancelling');
+  assert.equal((await (await readControl(auth)).json()).cancel,true);
+  assert.equal((await request(result,{task_id:active.task_id,cancelled:true},auth)).status,200);
+  const stopped=await call('relay_observe',{task_id:active.task_id});
+  assert.deepEqual(stopped.events.map(e=>e.state),['queued','running','cancelling','cancelled']);
+  assert.equal(stopped.output,undefined);
   const stale=await submitDeviceJob(agent,{...job,request_id:'two'});
   await request(poll,{tools},auth);
   const maintenance=new DatabaseSync(path.join(dir,'worker-jobs.sqlite'));

@@ -7,7 +7,7 @@ import { siteLoginLinks, siteLoginUrl, loginVerificationKey } from './site-login
 import { bookmarkProject, importProject, projectRequest, projects } from './projects.mjs';
 import {
   listWorkers, createWorker, revokeWorker, authenticateWorker, pollWorker, finishWorkerJob,
-  listWorkerTasks, workerTaskOutput,
+  listWorkerTasks, workerTaskOutput, observeWorkerTask, interruptWorkerTask, workerTaskControl,
 } from './worker-jobs.mjs';
 import { config } from './config.mjs';
 import { db, tables, logEvent, needsSetup, createOwner, hasDemoData, clearDemoData } from './store.mjs';
@@ -118,7 +118,7 @@ export async function handleApi(req, res, url) {
     return ok(res, devicePolicy(body.siteId, body.accountId, body.token, body.browser));
   }
 
-  if (p === '/worker/poll' || p === '/worker/result') {
+  if (p === '/worker/poll' || p === '/worker/result' || p === '/worker/control') {
     assert(m === 'POST', 405, '请求方式不正确');
     const credential = req.headers.authorization;
     await authenticateWorker(credential, ip);
@@ -126,7 +126,11 @@ export async function handleApi(req, res, url) {
     res.setHeader('Cache-Control','no-store');
     if (p === '/worker/poll') {
       const body = await readJson(req, 64 * 1024);
-      return ok(res, await pollWorker(credential, body?.tools));
+      return ok(res, await pollWorker(credential, body?.tools, body?.control === true));
+    }
+    if (p === '/worker/control') {
+      const body = await readJson(req, 1024);
+      return ok(res, await workerTaskControl(credential, body?.task_id));
     }
     return ok(res, await finishWorkerJob(credential, await readJson(req, 1450 * 1024)));
   }
@@ -189,6 +193,12 @@ export async function handleApi(req, res, url) {
     if (m === 'GET' && p === '/workers') return ok(res, await listWorkers());
     const recent = /^\/workers\/([\w-]+)\/tasks$/.exec(p);
     if (m === 'GET' && recent) return ok(res, await listWorkerTasks(recent[1]));
+    const events = /^\/workers\/([\w-]+)\/tasks\/([\w-]+)\/events$/.exec(p);
+    if (m === 'GET' && events) {
+      const after = url.searchParams.get('after') ?? '0';
+      assert(/^\d{1,16}$/.test(after) && Number.isSafeInteger(Number(after)), 400, '事件游标无效');
+      return ok(res, await observeWorkerTask(events[1], events[2], Number(after)));
+    }
     const artifact = /^\/workers\/([\w-]+)\/tasks\/([\w-]+)\/output$/.exec(p);
     if (m === 'GET' && artifact) {
       const output = await workerTaskOutput(artifact[1], artifact[2]);
@@ -203,13 +213,21 @@ export async function handleApi(req, res, url) {
       return res.end(bytes);
     }
     const revoke = /^\/workers\/([\w-]+)\/revoke$/.exec(p);
-    assert(m === 'POST' && (p === '/workers' || revoke), 405, '请求方式不正确');
+    const taskAction = /^\/workers\/([\w-]+)\/tasks\/([\w-]+)\/(interrupt|archive)$/.exec(p);
+    assert(m === 'POST' && (p === '/workers' || revoke || taskAction), 405, '请求方式不正确');
     const origin = req.headers.origin;
     assert((!origin || [config.appOrigin,config.publicUrl].includes(origin)) &&
       !['cross-site','same-site'].includes(req.headers['sec-fetch-site']) &&
       req.headers['content-type']?.split(';')[0].trim() === 'application/json', 403, '请从 Relay 的设备页面操作');
     const body = await readJson(req, 2048);
     if (revoke) return ok(res, await revokeWorker(revoke[1]));
+    if (taskAction) {
+      const [, deviceId, taskId, action] = taskAction;
+      if (action === 'interrupt') return ok(res, await interruptWorkerTask(deviceId, taskId));
+      const { archiveWorkerOutput } = await import('./worker-archive.mjs');
+      const { ability, created } = await archiveWorkerOutput(deviceId, taskId);
+      return stored(res, { id: ability.id, created });
+    }
     return ok(res, await createWorker(body?.name,body?.agent_id));
   }
 

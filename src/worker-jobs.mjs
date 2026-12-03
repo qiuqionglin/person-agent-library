@@ -5,6 +5,7 @@ import path from 'node:path';
 import { config } from './config.mjs';
 import { db, tables } from './store.mjs';
 import { HttpError, assert, randToken, sha256, uid } from './util.mjs';
+import { wakeWorker, dropWorkerChannel, workerChannelState } from './worker-channel-signals.mjs';
 
 const MINUTE = 60_000;
 const ONLINE = 45_000;
@@ -15,6 +16,8 @@ const MAX_OUTPUT = 1024 * 1024;
 const TOOL_ID = /^[a-z][a-z0-9_.-]{0,63}$/i;
 const FILE_NAME = /^[a-z0-9][a-z0-9_.-]{0,119}$/i;
 const FORMATS = new Set(['text/plain','text/csv','application/json','application/octet-stream','image/svg+xml','image/png','application/pdf']);
+const TEXT_INPUT_FORMATS = new Set(['text/plain','text/csv','application/json']);
+const MAX_INPUT = 32 * 1024;
 let connection;
 
 async function database() {
@@ -31,6 +34,7 @@ async function database() {
       PRAGMA busy_timeout=3000;
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
+      BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS workers(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, agent_id TEXT NOT NULL,
         token_hash TEXT UNIQUE, created INTEGER NOT NULL, revoked INTEGER,
@@ -44,6 +48,29 @@ async function database() {
         UNIQUE(agent_id,request_id)
       );
       CREATE INDEX IF NOT EXISTS jobs_worker_state ON jobs(worker_id,state,created);
+      CREATE TABLE IF NOT EXISTS job_input_artifacts(
+        task_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+        source_task_id TEXT NOT NULL
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS job_events(
+        task_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL,
+        kind TEXT NOT NULL, PRIMARY KEY(task_id,sequence)
+      ) WITHOUT ROWID;
+      -- Old releases stored only the latest state. Expose that single observation honestly.
+      INSERT INTO job_events(task_id,sequence,state,at,kind)
+        SELECT j.id,1,j.state,j.updated,'snapshot' FROM jobs j
+        WHERE NOT EXISTS (SELECT 1 FROM job_events e WHERE e.task_id=j.id);
+      CREATE TRIGGER IF NOT EXISTS jobs_on_create AFTER INSERT ON jobs BEGIN
+        INSERT INTO job_events VALUES(NEW.id,1,NEW.state,NEW.created,'transition');
+      END;
+      CREATE TRIGGER IF NOT EXISTS jobs_on_state AFTER UPDATE OF state ON jobs
+      WHEN NEW.state <> OLD.state BEGIN
+        INSERT INTO job_events(task_id,sequence,state,at,kind)
+          SELECT NEW.id,coalesce(max(sequence),0)+1,NEW.state,NEW.updated,'transition'
+          FROM job_events WHERE task_id=NEW.id;
+      END;
+      COMMIT;
     `);
     connection = sql;
     return sql;
@@ -66,9 +93,11 @@ function atomic(sql, action) {
 }
 
 function sweep(sql, now) {
-  sql.prepare("UPDATE jobs SET state='expired',input='',error='任务超时',updated=? WHERE (state='queued' AND created<=?) OR (state='running' AND updated<=?)")
+  sql.prepare(`UPDATE jobs SET state='expired',input='',
+    error=CASE WHEN state='cancelling' THEN '设备未在期限内确认停止' ELSE '任务超时' END,updated=?
+    WHERE (state='queued' AND created<=?) OR (state IN ('running','cancelling') AND updated<=?)`)
     .run(now, now - QUEUE_LIMIT, now - RUN_LIMIT);
-  sql.prepare("DELETE FROM jobs WHERE state NOT IN ('queued','running') AND updated<=?").run(now - RETENTION);
+  sql.prepare("DELETE FROM jobs WHERE state NOT IN ('queued','running','cancelling') AND updated<=?").run(now - RETENTION);
   sql.prepare('DELETE FROM workers WHERE revoked IS NOT NULL AND revoked<=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE worker_id=workers.id)').run(now - RETENTION);
 }
 
@@ -92,7 +121,8 @@ function validTools(tools) {
 }
 
 function publicDevice(row) {
-  return { id: row.id, name: row.name, online: row.revoked == null && row.seen > Date.now() - ONLINE, tools: JSON.parse(row.tools) };
+  const online = row.revoked == null && row.seen > Date.now() - ONLINE;
+  return { id: row.id, name: row.name, online, channel: online ? (workerChannelState(row.id) ? 'wss' : 'https') : null, tools: JSON.parse(row.tools) };
 }
 
 export async function listWorkers() {
@@ -120,13 +150,15 @@ export async function createWorker(name, agentId) {
 
 export async function revokeWorker(id) {
   const sql = await database();
-  return atomic(sql, () => {
+  const result = atomic(sql, () => {
     assert(sql.prepare('SELECT id FROM workers WHERE id=?').get(id), 404, '设备不存在');
     const now = Date.now();
     sql.prepare("UPDATE workers SET revoked=coalesce(revoked,?),token_hash=NULL,tools='[]' WHERE id=?").run(now, id);
-    sql.prepare("UPDATE jobs SET state='expired',input='',error='设备已撤销',updated=? WHERE worker_id=? AND state IN ('queued','running')").run(now, id);
+    sql.prepare("UPDATE jobs SET state='expired',input='',error='设备已撤销',updated=? WHERE worker_id=? AND state IN ('queued','running','cancelling')").run(now, id);
     return { ok: true };
   });
+  dropWorkerChannel(id);
+  return result;
 }
 
 function requireCredential(credential) {
@@ -154,7 +186,7 @@ export async function authenticateWorker(credential, source = '') {
   const bucket = failedAuth.get(ip);
   assert(!bucket || bucket.until <= now || bucket.count < 90, 429, '设备认证过于频繁，请稍后重试');
   try {
-    authorizedWorker(await database(), credential);
+    return authorizedWorker(await database(), credential);
   } catch (error) {
     if (error.status === 401) {
       if (bucket && bucket.until > now) bucket.count++;
@@ -181,17 +213,41 @@ function resultView(row) {
   return result;
 }
 
+function referencedInput(sql, agentId, sourceId) {
+  const source = sql.prepare(`SELECT j.state,j.output FROM jobs j JOIN workers w ON w.id=j.worker_id
+    WHERE j.id=? AND j.agent_id=? AND w.agent_id=? AND w.revoked IS NULL`).get(sourceId,agentId,agentId);
+  assert(source,404,'输入产物不存在');
+  assert(source.state === 'succeeded' && source.output,409,'输入产物尚不可用');
+  const output = JSON.parse(source.output);
+  assert(TEXT_INPUT_FORMATS.has(output.mime_type),415,'输入产物须为纯文本、CSV 或 JSON');
+  assert(output.data_base64.length <= 4 * Math.ceil(MAX_INPUT / 3),413,'输入产物超过 32 KiB');
+  const bytes = Buffer.from(output.data_base64,'base64');
+  assert(bytes.length <= MAX_INPUT,413,'输入产物超过 32 KiB');
+  let value;
+  try { value = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes); }
+  catch { throw new HttpError(400,'输入产物须为有效 UTF-8 文本'); }
+  assert(!value.includes('\0'),400,'输入产物含有空字符');
+  return value;
+}
+
 export async function submitDeviceJob(agentId, request) {
   assert(activeAgent(agentId), 403, '无权使用设备');
   assert(request && typeof request === 'object' && !Array.isArray(request), 400, '任务参数无效');
-  const { device_id, tool_id, args = [], input = '', request_id } = request;
+  const { device_id, tool_id, args = [], input = '', request_id, input_task_id } = request;
+  const hasReference = Object.hasOwn(request,'input_task_id');
   assert(boundedText(device_id, 100) && boundedText(tool_id,64) && TOOL_ID.test(tool_id), 400, '任务目标无效');
   assert(boundedText(request_id,128) && /^[a-zA-Z0-9_.:-]{1,128}$/.test(request_id), 400, '请求标识无效');
   assert(Array.isArray(args) && args.length <= 16 && args.every(arg => boundedText(arg,256)), 400, '工具参数无效');
-  assert(typeof input === 'string' && !input.includes('\0') && Buffer.byteLength(input) <= 32 * 1024, 400, '输入须为最多 32 KiB 的文本');
-  const digest = sha256(JSON.stringify([device_id,tool_id,args,input]));
+  if (hasReference) {
+    assert(!Object.hasOwn(request,'input') && boundedText(input_task_id,100),400,'请选择文本输入或有效的输入产物任务 ID');
+  } else {
+    assert(typeof input === 'string' && !input.includes('\0') && Buffer.byteLength(input) <= MAX_INPUT, 400, '输入须为最多 32 KiB 的文本');
+  }
+  // Keep the original inline request digest. A reference is tied to an immutable source job,
+  // so a retry can find its existing receipt even if that source has since expired.
+  const digest = sha256(JSON.stringify([device_id,tool_id,args,hasReference ? {input_task_id} : input]));
   const sql = await database();
-  return atomic(sql, () => {
+  const result = atomic(sql, () => {
     const now = Date.now();
     sweep(sql, now);
     const device = sql.prepare('SELECT seen,tools FROM workers WHERE id=? AND agent_id=? AND revoked IS NULL').get(device_id,agentId);
@@ -203,13 +259,17 @@ export async function submitDeviceJob(agentId, request) {
     }
     assert(device.seen > now - ONLINE, 409, '设备离线');
     assert(JSON.parse(device.tools).some(tool => tool.id === tool_id), 404, '设备工具不存在');
-    assert(sql.prepare("SELECT count(*) AS n FROM jobs WHERE worker_id=? AND state IN ('queued','running')").get(device_id).n < 8, 429, '设备队列已满');
+    if (hasReference) referencedInput(sql,agentId,input_task_id);
+    assert(sql.prepare("SELECT count(*) AS n FROM jobs WHERE worker_id=? AND state IN ('queued','running','cancelling')").get(device_id).n < 8, 429, '设备队列已满');
     assert(sql.prepare('SELECT count(*) AS n FROM jobs').get().n < 256, 429, '设备任务存储已满，请稍后重试');
     const id = uid('job');
     sql.prepare("INSERT INTO jobs(id,worker_id,agent_id,request_id,request_hash,tool_id,args,input,state,created,updated) VALUES (?,?,?,?,?,?,?,?,'queued',?,?)")
       .run(id, device_id, agentId, request_id, digest, tool_id, JSON.stringify(args), input, now, now);
+    if (hasReference) sql.prepare('INSERT INTO job_input_artifacts(task_id,source_task_id) VALUES(?,?)').run(id,input_task_id);
     return { task_id: id, state: 'queued' };
   });
+  if (result.state === 'queued') wakeWorker(device_id);
+  return result;
 }
 
 export async function getDeviceJob(agentId, taskId) {
@@ -224,7 +284,82 @@ export async function getDeviceJob(agentId, taskId) {
   });
 }
 
-export async function pollWorker(credential, tools) {
+// Public event cursors are local to one job. Statements in the same transaction see the
+// same lifecycle state, last event and artifact metadata, even while a Worker reconnects.
+export async function observeDeviceJob(agentId, taskId, after = 0) {
+  assert(activeAgent(agentId), 403, '无权使用设备');
+  return observeJob(await database(),taskId,after,'j.agent_id',agentId);
+}
+
+export async function observeWorkerTask(workerId, taskId, after = 0) {
+  assert(boundedText(workerId,100),400,'设备标识无效');
+  return observeJob(await database(),taskId,after,'w.id',workerId);
+}
+
+function observeJob(sql, taskId, after, binding, subject) {
+  assert(boundedText(taskId,100), 400, '任务标识无效');
+  assert(Number.isSafeInteger(after) && after >= 0, 400, '事件游标无效');
+  return atomic(sql, () => {
+    sweep(sql, Date.now());
+    const job = sql.prepare(`SELECT j.state,j.error,
+        json_extract(j.output,'$.filename') AS filename, json_extract(j.output,'$.mime_type') AS mime_type,
+        json_extract(j.output,'$.sha256') AS sha256,
+        length(json_extract(j.output,'$.data_base64')) AS encoded_length,
+        substr(json_extract(j.output,'$.data_base64'),-2) AS tail
+      FROM jobs j JOIN workers w ON w.id=j.worker_id
+      WHERE j.id=? AND ${binding}=? AND w.revoked IS NULL`).get(taskId,subject);
+    assert(job, 404, '任务不存在');
+    const last = sql.prepare('SELECT max(sequence) AS sequence FROM job_events WHERE task_id=?').get(taskId);
+    assert(after <= last.sequence, 400, '事件游标超出此任务范围');
+    const rows = sql.prepare('SELECT sequence,state,at,kind FROM job_events WHERE task_id=? AND sequence>? ORDER BY sequence LIMIT 64').all(taskId,after);
+    const events = rows.map(e => ({...e, at:new Date(e.at).toISOString()}));
+    const result = {task_id:taskId,state:job.state,events,next_cursor:events.at(-1)?.sequence ?? after};
+    if (job.filename) {
+      const size = 3 * (job.encoded_length / 4) - (job.tail.match(/=/g) || []).length;
+      result.output = {filename:job.filename,mime_type:job.mime_type,sha256:job.sha256,size_bytes:size};
+    }
+    if (job.error) result.error = job.error;
+    return result;
+  });
+}
+
+function interruptJob(sql, taskId, binding, subject) {
+  assert(boundedText(taskId,100), 400, '任务标识无效');
+  return atomic(sql, () => {
+    const now = Date.now();
+    sweep(sql, now);
+    const job = sql.prepare(`SELECT j.state FROM jobs j JOIN workers w ON w.id=j.worker_id
+      WHERE j.id=? AND ${binding}=? AND w.revoked IS NULL`).get(taskId,subject);
+    assert(job,404,'任务不存在');
+    const next = {queued:'cancelled',running:'cancelling'}[job.state];
+    if (next) sql.prepare("UPDATE jobs SET state=?,input='',updated=? WHERE id=?").run(next,now,taskId);
+    return {task_id:taskId,state:next || job.state};
+  });
+}
+
+export async function interruptDeviceJob(agentId, taskId) {
+  assert(activeAgent(agentId),403,'无权使用设备');
+  return interruptJob(await database(),taskId,'j.agent_id',agentId);
+}
+
+export async function interruptWorkerTask(workerId, taskId) {
+  assert(boundedText(workerId,100),400,'设备标识无效');
+  return interruptJob(await database(),taskId,'w.id',workerId);
+}
+
+export async function workerTaskControl(credential, taskId) {
+  assert(boundedText(taskId,100),400,'任务标识无效');
+  const sql = await database();
+  return atomic(sql, () => {
+    const device = authorizedWorker(sql, credential);
+    sweep(sql, Date.now());
+    const job = sql.prepare('SELECT state FROM jobs WHERE id=? AND worker_id=?').get(taskId,device.id);
+    assert(job && job.state !== 'queued',404,'没有此设备已领取的任务');
+    return {cancel:job.state !== 'running'};
+  });
+}
+
+export async function pollWorker(credential, tools, controlSupported = false) {
   const catalog = validTools(tools);
   const sql = await database();
   return atomic(sql, () => {
@@ -232,16 +367,29 @@ export async function pollWorker(credential, tools) {
     const now = Date.now();
     sweep(sql, now);
     sql.prepare('UPDATE workers SET seen=?,tools=? WHERE id=?').run(now, JSON.stringify(catalog), device.id);
-    if (sql.prepare("SELECT id FROM jobs WHERE worker_id=? AND state='running'").get(device.id)) return { job: null };
-    const rows = sql.prepare("SELECT id,tool_id,args,input FROM jobs WHERE worker_id=? AND state='queued' ORDER BY created,id").all(device.id);
+    if (sql.prepare("SELECT id FROM jobs WHERE worker_id=? AND state IN ('running','cancelling')").get(device.id)) return { job: null };
+    const rows = sql.prepare(`SELECT j.id,j.tool_id,j.args,j.input,r.source_task_id FROM jobs j
+      LEFT JOIN job_input_artifacts r ON r.task_id=j.id
+      WHERE j.worker_id=? AND j.state='queued' ORDER BY j.created,j.id`).all(device.id);
     for (const row of rows) {
       if (!catalog.some(tool => tool.id === row.tool_id)) {
         sql.prepare("UPDATE jobs SET state='failed',error='设备已移除此工具',input='',updated=? WHERE id=?").run(now,row.id);
         continue;
       }
+      let input = row.input;
+      if (row.source_task_id) {
+        try { input = referencedInput(sql,device.agent_id,row.source_task_id); }
+        catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+          sql.prepare("UPDATE jobs SET state='failed',input='',error='输入产物已不可用',updated=? WHERE id=?").run(now,row.id);
+          continue;
+        }
+      }
       // A lost poll response must not lead to a second execution.
       sql.prepare("UPDATE jobs SET state='running',input='',updated=? WHERE id=?").run(now,row.id);
-      return { job: {task_id:row.id, tool_id:row.tool_id, args:JSON.parse(row.args), input:row.input} };
+      const job = {task_id:row.id, tool_id:row.tool_id, args:JSON.parse(row.args), input};
+      if (controlSupported) job.control = true;
+      return { job };
     }
     return { job: null };
   });
@@ -258,14 +406,16 @@ function validateOutput(output) {
 }
 
 export async function finishWorkerJob(credential, body) {
-  assert(body && boundedText(body.task_id,100) && (Object.hasOwn(body,'error') !== Object.hasOwn(body,'output')), 400, '结果格式无效');
+  assert(body && boundedText(body.task_id,100) && ['error','output','cancelled'].filter(k=>Object.hasOwn(body,k)).length === 1, 400, '结果格式无效');
+  const cancellation = Object.hasOwn(body,'cancelled');
   let output = null, error = null;
-  if (Object.hasOwn(body,'output')) output = JSON.stringify(validateOutput(body.output));
+  if (cancellation) assert(body.cancelled === true, 400, '停止回执无效');
+  else if (Object.hasOwn(body,'output')) output = JSON.stringify(validateOutput(body.output));
   else {
     assert(boundedText(body.error,1024), 400, '错误说明无效');
     error = body.error;
   }
-  const digest = sha256(JSON.stringify([output,error]));
+  const digest = sha256(cancellation ? 'cancelled' : JSON.stringify([output,error]));
   const sql = await database();
   return atomic(sql, () => {
     const device = authorizedWorker(sql, credential);
@@ -277,7 +427,14 @@ export async function finishWorkerJob(credential, body) {
       assert(row.result_hash === digest, 409, '任务已有其他结果');
       return { ok: true };
     }
-    assert(row.state === 'running', 409, '任务不再接受结果');
+    if (row.state === 'cancelling') {
+      // A normal receipt from an older Worker also proves its guest has finished. The
+      // cancel request won the transaction race, so discard its output instead of publishing it.
+      sql.prepare("UPDATE jobs SET state='cancelled',output=NULL,error=NULL,result_hash=?,updated=? WHERE id=?")
+        .run(digest,now,body.task_id);
+      return {ok:true};
+    }
+    assert(row.state === 'running' && !cancellation, 409, '任务不再接受结果');
     sql.prepare('UPDATE jobs SET state=?,output=?,error=?,result_hash=?,updated=? WHERE id=?')
       .run(output === null ? 'failed' : 'succeeded',output,error,digest,now,body.task_id);
     return { ok: true };

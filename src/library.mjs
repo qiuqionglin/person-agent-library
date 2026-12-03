@@ -160,9 +160,9 @@ export function executionView(a) {
   return out;
 }
 
-export function createAbility(input) {
+export function createAbility(input, id = uid('ability')) {
   const rec = normalizeAbility(input, null);
-  const ability = { ...rec, id: uid('ability'), version: 1, createdAt: iso(), updatedAt: iso(), versions: [] };
+  const ability = { ...rec, id, version: 1, createdAt: iso(), updatedAt: iso(), versions: [] };
   applyExecution(ability, input);
   db.db[tables.ABILITIES].unshift(ability);
   db.save();

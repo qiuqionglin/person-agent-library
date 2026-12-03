@@ -17,11 +17,11 @@ https://github.com/user-attachments/assets/65d27713-cf4a-40f5-bc13-f3fe526960ca
 
 ---
 
-## 跨设备文档工具（首个 V2 迭代）
+## 跨设备任务与产物（2.1.0-alpha.1）
 
 在网页的「设备与工具」中，所有者可以把一台安装了 Worker 的 Mac 绑定给指定 Agent。该 Agent 在任意电脑通过同一个 `/mcp` 查询设备、提交转换任务、取回文件。设备上线后会自动发现工具目录中新增的 WASI Preview 1 命令模块。软件包无需专用 Relay 插件或重新部署服务器。
 
-**服务端**使用 Node.js 24，设备任务写入数据目录下独立的 `worker-jobs.sqlite`。首版由 Mac 主动通过 HTTPS 轮询，空闲时约每三秒刷新，无需给 Mac 分配公网地址。一次输入最多 32 KiB UTF-8 文本，输出最多 1 MiB。任务结果保留 24 小时，可在设备页面下载，或用 MCP 资源 API 读取。文档工作进程不继承宿主环境变量，也不挂载家目录或第三方账号凭据。
+**服务端**使用 Node.js 24，设备任务写入数据目录下独立的 `worker-jobs.sqlite`。Mac 主动连接 `/ws/v1/worker` 接收任务和取消通知，请求内容及文件通过已认证的 HTTPS 领取与交付。WSS 中断时自动回到 HTTPS 轮询，恢复后重新连接。反向代理配置见 [deploy/nginx.conf](deploy/nginx.conf)。一次输入最多 32 KiB UTF-8 文本，输出最多 1 MiB。任务结果保留 24 小时，可在设备页面下载，或用 MCP 资源 API 读取。文档工作进程不继承宿主环境变量，也不挂载家目录或第三方账号凭据。
 
 **设备安装。** 在 Mac 安装 Node.js 和 [Wasmtime](https://github.com/bytecodealliance/wasmtime/releases)，建立当前用户专用的工具目录。网站创建绑定时仅显示一次设备令牌，填入本地权限为 `0600` 的 JSON 文件。`wasmtime` 和 `tools_dir` 要换成真实绝对路径。
 
@@ -46,6 +46,20 @@ worker/install-macos.sh "/absolute/path/config.json"
 | `device_tools` | 取得当前 Agent 可访问的设备、在线状态和工具清单 |
 | `device_run` | 传入 `device_id`、`tool_id`、`args`、`input`、`request_id`。同一任务重试沿用原标识和参数，返回同一 `task_id` |
 | `device_result` | 传入 `task_id` 查询状态。成功时获取文件引用及 SHA-256，`include_data: true` 可直接取回 Base64 字节 |
+
+V2 客户端可用以下接口执行任务。旧的 `device_run` 和 `device_result` 继续可用。
+
+| MCP 工具 | 输入与行为 |
+| --- | --- |
+| `relay_execute` | 传入 `target.device_id`、`action:{type:"wasi.run",id,args,input}` 和稳定的 `idempotency_key`。也可用 `action.input_task_id` 代替 `input`，直接引用同一 Agent 仍有权读取的任务产物（UTF-8 文本、CSV、JSON，最大 32 KiB） |
+| `relay_observe` | 传入 `task_id` 和可选 `after` 游标。响应含按序事件、当前状态和 `next_cursor`。断线后携带上次游标继续读 |
+| `relay_interrupt` | 传入 `task_id`。排队任务立刻取消；已领取的任务先进入 `cancelling`，收到设备结束回执后才显示 `cancelled`。超时未确认会显示 `expired` |
+
+所有者可在「设备与工具 → 最近任务」查看事件、取消任务或把成功产物归档到资料库。重复归档同一任务只生成一份资料，默认不向 Agent 启用。启用托管 Git 资料仓的部署沿用原件同步流程；界面区分已同步和待同步。旧任务第一次打开时显示迁移快照，从本次更新起记录实际状态变化。
+
+本次交付覆盖方案第 5、7、10、11、12、15 章中的设备任务闭环。通用 Session、具名本机账号适配器、更多原生 Runtime、大文件分块和候选 Skill 评测在后续阶段验收。本版的 WSS 用于唤醒，任务、回执和文件仍通过 HTTPS 交付。
+
+发布验收可以在临时数据目录运行 `node scripts/worker-events-check.mjs`、`node scripts/worker-jobs-check.mjs`、`node scripts/worker-archive-check.mjs`。使用 `node scripts/worker-channel-check.mjs /绝对路径/wasmtime` 验证真实计算的中断、断线回退与重连。
 
 可用 Go 的 `GOOS=wasip1 GOARCH=wasm` 从源码编译 `gofmt` 或 [GoAT](https://github.com/blampe/goat) 等支持标准输入/输出的工具。GoAT 将 ASCII 图形转为 SVG，元数据可使用 `{"description":"ASCII 图形转为 SVG","mime_type":"image/svg+xml","filename":"diagram.svg"}`。新模块放入目录后由下一次轮询登记。需要本机登录态的应用应通过单独授权的适配器接入；文档 Worker 处理无凭据的输入和输出。
 

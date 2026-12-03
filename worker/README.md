@@ -1,6 +1,6 @@
 # Mac 文档处理 Worker
 
-这个 Worker 把本机工具目录中的 WASI Preview 1 命令提供给指定的 Relay Agent。每个工具接收 UTF-8 标准输入和参数，输出一个文件。设备主动向 Relay 的 HTTPS 端点轮询。运行时为独立的 Wasmtime CLI，模块使用标准输入输出，工作目录、网络、主机环境变量和账号凭据均不传入模块。
+这个 Worker 把本机工具目录中的 WASI Preview 1 命令提供给指定的 Relay Agent。每个工具接收 UTF-8 标准输入和参数，输出一个文件。设备主动连接 Relay，WSS 通知它有新任务，任务输入、控制检查和文件回执经各自鉴权的 HTTPS 接口传输。运行时为独立的 Wasmtime CLI，模块使用标准输入输出，工作目录、网络、主机环境变量和账号凭据均不传入模块。
 
 ## 配置
 
@@ -48,14 +48,21 @@ worker/install-macos.sh "/absolute/path/to/config.json"
 
 ## 执行与验证
 
-正常空闲轮询间隔 3 秒，当次最多登记 32 个工具。每个任务最多 16 个参数，每项不超过 256 字节；输入上限 32 KiB，结果上限 1 MiB。`--help` 和 `-h` 独立使用时返回纯文本。每次执行限制为 64 MiB guest 线性内存、2 亿燃料指令预算及 15 秒进程墙钟。Wasmtime 指令参数固定在模块路径之前，调用方提供的参数传给 guest。[Wasmtime 参数语义](https://docs.wasmtime.dev/cli-options.html#run)
+WSS 连接正常时，新提交的任务会立即唤醒设备，设备每 15 秒刷新工具清单。长连接临时中断时，设备转为每 3 秒 HTTPS 轮询，同时退避重连。每次最多登记 32 个工具。每个任务最多 16 个参数，每项不超过 256 字节；输入上限 32 KiB，结果上限 1 MiB。`--help` 和 `-h` 独立使用时返回纯文本。每次执行限制为 64 MiB guest 线性内存、2 亿燃料指令预算及 15 秒进程墙钟。Wasmtime 指令参数固定在模块路径之前，调用方提供的参数传给 guest。[Wasmtime 参数语义](https://docs.wasmtime.dev/cli-options.html#run)
 
 结果在配置目录的私有发件箱中暂存，服务器确认后移除。网络故障后重发已有文件及其摘要；设备凭据与 Relay 站点各有独立的发件箱。此版本用于无外部副作用的文档处理，Mac 休眠、应用退出和临时网络中断可在设备页查看在线状态变化。
+
+## 设备通道与取消
+
+生产环境将 `/ws/v1/worker` 反向代理到同一个 Relay 实例。Nginx 的该路由应配置 `proxy_http_version 1.1`、`proxy_set_header Upgrade $http_upgrade`、`proxy_set_header Connection "upgrade"`，以及大于 45 秒的读超时。设备握手后在第一条 WSS 消息提交凭据，每 15 秒发送心跳。新连接替代同设备的旧连接，撤销绑定将关闭当前连接。旧版 Worker 可以继续使用原有的 HTTPS 路由。
+
+对协商支持取消的任务，执行端在隔离子进程运行期间定期检查该任务的取消状态，收到请求后停止子进程，等待退出再提交回执。设备断线期间可能暂时无法收到取消请求；查看任务事件可确认实际状态。
 
 执行独立回归检查：
 
 ```sh
 node worker/worker-check.mjs "/absolute/path/to/wasmtime"
+node scripts/worker-channel-check.mjs "/absolute/path/to/wasmtime"
 ```
 
 测试启动本机回环 HTTP 服务和实际 Wasmtime，验证文件权限、WASI 参数、环境与文件隔离、结果哈希、503 恢复以及不重复执行的结果重投递。

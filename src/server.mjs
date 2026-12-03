@@ -11,6 +11,7 @@ import { closeAllUpstreams } from './upstream.mjs';
 import { startGithubAutoSync, stopGithubAutoSync } from './github.mjs';
 import { closeAllBrowsers } from './browser.mjs';
 import { handleApi } from './api.mjs';
+import { attachWorkerChannel } from './worker-channel.mjs';
 import { handleMcp } from './mcp.mjs';
 import './executor.mjs';
 
@@ -214,8 +215,11 @@ export function createServer() {
           token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
         });
       }
+      if (pathname === '/ws/v1/worker') {
+        return json(res,426,{error:'需要设备 WebSocket 连接'},{Upgrade:'websocket'});
+      }
       if (pathname === '/healthz') {
-        return json(res, 200, { ok: true, demo: config.demoMode, uptime: Math.round(process.uptime()), time: new Date().toISOString() });
+        return json(res, 200, { ok: true, release: config.release, demo: config.demoMode, uptime: Math.round(process.uptime()), time: new Date().toISOString() });
       }
       if (req.method === 'GET' || req.method === 'HEAD') {
         if (serveStatic(req, res, pathname)) return;
@@ -235,10 +239,12 @@ export function createServer() {
     socket.destroy();
   });
 
+  const closeWorkerChannel = attachWorkerChannel(server);
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    closeWorkerChannel();
     stopScheduler();
     stopGithubAutoSync();
     closeAllBrowsers();

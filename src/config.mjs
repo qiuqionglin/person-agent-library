@@ -25,6 +25,7 @@ const dataDir = path.resolve(process.env.DATA_DIR || 'data');
 const port = Number(process.env.PORT || 7077);
 
 export const config = {
+  release: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
   demoMode: bool(process.env.DEMO, false),
   port,
   host: process.env.HOST || '0.0.0.0',

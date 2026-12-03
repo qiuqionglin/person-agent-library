@@ -1,6 +1,6 @@
 {
   "name": "relay-agent-hub",
-  "version": "1.0.0",
+  "version": "2.1.0-alpha.1",
   "private": true,
   "description": "Relay · 个人 Agent 能力库 — 收藏 Skill / Prompt / 工具 / 流程，通过一个 MCP 端点给 Claude Code、Codex、Cursor 使用，并能以你的身份读取已登录的网站",
   "type": "module",
@@ -27,6 +27,7 @@
     "url": "git+https://github.com/qiuqionglin/person-agent-library.git"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.22.0"
+    "@modelcontextprotocol/sdk": "^1.22.0",
+    "ws": "8.23.1"
   }
 }

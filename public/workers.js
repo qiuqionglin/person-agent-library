@@ -1,6 +1,6 @@
 const taskLabels = {
   queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败',
-  expired: '已过期', interrupted: '已中断', cancelled: '已取消',
+  cancelling: '等待设备确认停止', expired: '已过期', interrupted: '已中断', cancelled: '已取消',
 };
 
 export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText, confirmAsk, owner }) {
@@ -26,19 +26,104 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
 
   function taskUrl(id) { return '/workers/' + encodeURIComponent(id) + '/tasks'; }
 
+  function taskRow(deviceId, task) {
+    const endpoint = taskUrl(deviceId) + '/' + encodeURIComponent(task.task_id);
+    const row = document.createElement('div');
+    row.className = 'worker-task';
+    row.dataset.taskId = task.task_id;
+    row.innerHTML = `<div class="worker-task-head"><div><strong>${esc(task.tool_id)}</strong>
+      <div class="muted"><span data-state></span> · ${esc(new Date(task.created_at).toLocaleString())}</div></div>
+      <div class="actions"><button class="btn small" data-interrupt>取消任务</button>
+      <a class="btn small" data-download hidden>${ic('download')} 下载</a>
+      <button class="btn small" data-archive hidden>存入能力库</button></div></div>
+      <div data-error></div><details data-history><summary>任务记录</summary><ol></ol><div class="muted" role="status"></div></details>`;
+    const details = row.querySelector('[data-history]');
+    const list = details.querySelector('ol');
+    const status = details.querySelector('[role=status]');
+    const cancel = row.querySelector('[data-interrupt]');
+    const download = row.querySelector('[data-download]');
+    const archive = row.querySelector('[data-archive]');
+    let state, after = 0, serial = 0, timer;
+
+    function update(info) {
+      state = info.state;
+      row.querySelector('[data-state]').textContent = taskLabels[state] || state;
+      row.querySelector('[data-error]').textContent = info.error || '';
+      cancel.hidden = !['queued','running'].includes(state);
+      const filename = info.output?.filename || info.filename;
+      const available = state === 'succeeded' && !!filename;
+      archive.hidden = download.hidden = !available;
+      if (available) {
+        download.href = '/api' + endpoint + '/output';
+        download.download = filename;
+        download.textContent = filename;
+      }
+    }
+
+    async function observe(generation) {
+      if (!row.isConnected || !row.closest('[data-tasks]')?.open || !details.open || generation !== serial) return;
+      try {
+        const view = await api(endpoint + '/events?after=' + after);
+        if (!row.isConnected || !details.open || generation !== serial) return;
+        update(view);
+        for (const event of view.events) {
+          const item = document.createElement('li');
+          const label = taskLabels[event.state] || event.state;
+          item.textContent = new Date(event.at).toLocaleTimeString() + ' · ' + label + (event.kind === 'snapshot' ? '（历史快照）' : '');
+          list.append(item);
+        }
+        after = view.next_cursor;
+        status.textContent = '';
+        if (['queued','running','cancelling'].includes(state)) {
+          timer = setTimeout(() => void observe(generation), 2000);
+        }
+      } catch (error) { if (row.isConnected && generation === serial) status.textContent = error.message; }
+    }
+
+    details.ontoggle = () => {
+      clearTimeout(timer);
+      serial++;
+      if (details.open) void observe(serial);
+    };
+    cancel.onclick = async () => {
+      if (cancel.disabled) return;
+      cancel.disabled = true;
+      try {
+        const view = await api(endpoint + '/interrupt', { method: 'POST', body: {} });
+        if (row.isConnected) {
+          update(view);
+          if (!details.open) details.open = true;
+          else { clearTimeout(timer); void observe(++serial); }
+        }
+      } catch (error) { if (row.isConnected) toast(error.message, true); }
+      finally { cancel.disabled = false; }
+    };
+    archive.onclick = async () => {
+      if (archive.disabled) return;
+      archive.disabled = true;
+      try {
+        const result = await api(endpoint + '/archive', { method: 'POST', body: {} });
+        if (row.isConnected) {
+          const pending = result.storage?.state === 'pending';
+          const message = pending ? '已存入能力库，等待同步到 GitHub'
+            : result.storage?.state === 'saved' ? '已存入能力库并同步到 GitHub' : '已存入能力库';
+          toast(message, pending);
+          archive.textContent = pending ? '重试同步' : '已存入能力库';
+          if (pending) archive.disabled = false;
+        }
+      } catch (error) { archive.disabled = false; if (row.isConnected) toast(error.message, true); }
+    };
+    update(task);
+    return row;
+  }
+
   async function loadTasks(deviceId, area) {
     area.textContent = '正在读取任务…';
     try {
       const { tasks } = await api(taskUrl(deviceId));
       if (!area.isConnected) return;
-      area.innerHTML = tasks.length ? tasks.map(task => {
-        const ready = task.state === 'succeeded' && task.filename;
-        const link = ready ? '/api' + taskUrl(deviceId) + '/' + encodeURIComponent(task.task_id) + '/output' : '';
-        return `<div class="worker-task"><div><strong>${esc(task.tool_id)}</strong>
-          <div class="muted">${esc(taskLabels[task.state] || task.state)} · ${esc(new Date(task.created_at).toLocaleString())}</div>
-          ${task.error ? '<div>' + esc(task.error) + '</div>' : ''}</div>
-          ${ready ? `<a class="btn small" href="${esc(link)}" download="${esc(task.filename)}">${ic('download')} ${esc(task.filename)}</a>` : ''}</div>`;
-      }).join('') : '<p class="muted">尚无任务。在已授权的 Agent 中调用 device_run 即可提交。</p>';
+      if (tasks.length) area.replaceChildren(...tasks.map(task => taskRow(deviceId, task)));
+      else area.textContent = '尚无任务。在已授权的 Agent 中调用 relay_execute 即可提交。';
     } catch (error) { if (area.isConnected) area.textContent = error.message; }
   }
 
@@ -51,10 +136,11 @@ export function renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText
       const agent = agents.find(a => a.id === device.agent_id);
       const disabled = !!device.revoked;
       const status = disabled ? '已撤销' : device.online ? '在线' : '离线';
+      const transport = device.online && (device.channel === 'wss' ? 'WSS 连接' : device.channel === 'https' ? 'HTTPS 轮询' : '');
       const tools = device.tools || [];
       return `<article class="panel pad worker-item" data-device="${esc(device.id)}">
         <div class="worker-line"><div><div class="worker-title"><h2>${esc(device.name)}</h2><span class="state">${status}</span></div>
-        <div class="muted">授权 Agent · ${esc(agent?.name || device.agent_id)}</div></div>
+        <div class="muted">授权 Agent · ${esc(agent?.name || device.agent_id)}${transport ? ' · '+esc(transport) : ''}</div></div>
         ${disabled ? '' : '<button class="btn danger small" data-revoke>撤销绑定</button>'}</div>
         ${disabled ? '' : `<div class="worker-tools"><h3>设备工具</h3>
         ${tools.length ? '<ul>' + tools.map(t => `<li><code>${esc(t.id)}</code> ${esc(t.description || '')}</li>`).join('') + '</ul>' :

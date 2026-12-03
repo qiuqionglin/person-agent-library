@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { openWakeChannel } from './wake-channel.mjs';
 
 const toolId = /^[a-z][a-z0-9_.-]{0,63}$/;
 const mimeTypes = new Set(['text/plain', 'text/csv', 'application/json', 'image/svg+xml', 'image/png', 'application/pdf', 'application/octet-stream']);
@@ -120,7 +121,8 @@ export async function discover(dir) {
   return map;
 }
 
-export async function runTool(runtime, tool, args, input) {
+export async function runTool(runtime, tool, args, input, signal) {
+  signal?.throwIfAborted();
   if (!Array.isArray(args) || args.length > 16 || args.some(a => typeof a !== 'string' || a.includes('\0') || Buffer.byteLength(a) > 256) ||
       typeof input !== 'string' || Buffer.byteLength(input) > 32768) throw Error('工具输入超出范围');
   const scratch = await fs.mkdtemp(path.join(tmpdir(), 'relay-wasi-'));
@@ -129,6 +131,7 @@ export async function runTool(runtime, tool, args, input) {
   const command = ['run','-W','fuel=200000000','-W','timeout=14s','-W','max-memory-size=67108864',
     '-W','max-table-elements=100000','-W','max-memories=1','-W','max-tables=4',tool.modulePath,...args];
   try {
+    signal?.throwIfAborted();
     return await new Promise((resolve,reject)=>{
       const child = spawn(runtime, command, { cwd: scratch, env: {}, shell:false, stdio:['pipe','pipe','pipe'] });
       const onExit = () => child.kill('SIGKILL');
@@ -139,6 +142,8 @@ export async function runTool(runtime, tool, args, input) {
       function stop(reason) {
         if (!failure) { failure = reason; child.kill('SIGKILL'); }
       }
+      const cancel = () => stop('任务已取消');
+      signal?.addEventListener('abort',cancel,{once:true});
       const timer = setTimeout(()=>stop('工具执行超时'), 15000);
       child.stdout.on('data',buf=>{
         received += buf.length;
@@ -153,6 +158,7 @@ export async function runTool(runtime, tool, args, input) {
       child.stdin.on('error',()=>{ /* guest may finish before reading all stdin */ });
       child.once('error',()=>{failure = '无法启动本机 Wasmtime';});
       child.once('close',code=>{
+        signal?.removeEventListener('abort',cancel);
         process.off('exit',onExit);
         clearTimeout(timer);
         if (failure || code !== 0) { reject(Error(failure || 'WASI 工具执行失败（退出码 ' + code + '）')); return; }
@@ -166,9 +172,10 @@ export async function runTool(runtime, tool, args, input) {
   } finally { await fs.rm(scratch,{recursive:true,force:true}); }
 }
 
-async function call(conf, action, data) {
+async function call(conf, action, data, signal) {
+  const timeout=AbortSignal.timeout(18000);
   const response = await fetch(conf.origin + '/api/worker/' + action, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(18000),
+    method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal,timeout]) : timeout,
     headers: { authorization: 'Bearer ' + conf.token, 'content-type': 'application/json' }, body: JSON.stringify(data),
   });
   if (!response.ok) {
@@ -209,23 +216,44 @@ async function saveReceipt(conf, result) {
   return file;
 }
 
+// Poll only during a cancellable computation. Link the receipt to the subprocess
+// close event: a cancellation request alone does not establish that execution stopped.
+function monitorCancellation(conf, job, controller) {
+  const finished = new AbortController();
+  let timer;
+  async function check() {
+    try {
+      const control = await call(conf,'control',{task_id:job.task_id},finished.signal);
+      if (control.cancel === true) controller.abort();
+    } catch(error) {
+      if ([401,403,404,410].includes(error.status)) controller.abort();
+    } finally {
+      if (!finished.signal.aborted && !controller.signal.aborted) timer=setTimeout(check,500);
+    }
+  }
+  if (job.control === true) timer=setTimeout(check,250);
+  return () => { clearTimeout(timer); finished.abort(); };
+}
+
 export async function tick(conf) {
   await fs.mkdir(conf.outbox,{recursive:true,mode:0o700});
   for (const entry of await fs.readdir(conf.outbox)) {
     if (/^[0-9a-f]{64}\.json$/.test(entry)) await deliver(conf,path.join(conf.outbox,entry));
   }
   const tools = await discover(conf.toolsDir);
-  const {job} = await call(conf,'poll',{tools:[...tools.values()].map(({id,description})=>({id,description}))});
+  const {job} = await call(conf,'poll',{control:true,tools:[...tools.values()].map(({id,description})=>({id,description}))});
   if (!job) return false;
   if (typeof job.task_id !== 'string' || !job.task_id || job.task_id.length>128) throw Error('Relay 任务 ID 无效');
   let result;
+  const controller = new AbortController();
+  const stopMonitoring = monitorCancellation(conf,job,controller);
   try {
     const tool = tools.get(job.tool_id);
     if (!tool) throw Error('设备上没有此工具');
-    result = {task_id:job.task_id,output:await runTool(conf.wasmtime,tool,job.args,job.input)};
+    result = {task_id:job.task_id,output:await runTool(conf.wasmtime,tool,job.args,job.input,controller.signal)};
   } catch(e) {
-    result = {task_id:job.task_id,error:e.code ? '设备未能准备本次隔离执行环境' : e.message.replace(/[\x00-\x1f\x7f]/g,' ').slice(0,160)};
-  }
+    result = controller.signal.aborted ? {task_id:job.task_id,cancelled:true} : {task_id:job.task_id,error:e.code ? '设备未能准备本次隔离执行环境' : e.message.replace(/[\x00-\x1f\x7f]/g,' ').slice(0,160)};
+  } finally { stopMonitoring(); }
   const file = await saveReceipt(conf,result);
   await deliver(conf,file);
   return true;
@@ -242,19 +270,22 @@ async function main() {
   }
   process.once('SIGINT',()=>process.exit(0));
   process.once('SIGTERM',()=>process.exit(0));
+  const wake = openWakeChannel(conf);
   let retry = 1000;
-  for (;;) {
-    try {
-      const busy = await tick(conf);
-      retry = 1000;
-      if (!busy) await sleep(3000);
-    } catch(e) {
-      if (e.status===401 || e.status===403) { console.error('设备授权已失效，Worker 已停止。'); return; }
-      console.error(e.message);
-      await sleep(retry);
-      retry = Math.min(30000,2*retry);
+  try {
+    while (!wake.stopped) {
+      try {
+        const busy = await tick(conf);
+        retry = 1000;
+        if (!busy) await wake.wait();
+      } catch(e) {
+        if (e.status===401 || e.status===403) { console.error('设备授权已失效，Worker 已停止。'); return; }
+        console.error(e.message);
+        await sleep(retry);
+        retry = Math.min(30000,2*retry);
+      }
     }
-  }
+  } finally { wake.close(); }
 }
 
 // Node canonicalizes the module URL. macOS /var and user-facing launcher paths can be symlinks.
