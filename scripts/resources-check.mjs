@@ -57,7 +57,7 @@ try {
   agents[0].exec.push(svc.id);
   await bookmarkProject('https://github.com/example/fixture');
   const device=await createWorker('Office',agents[0].id);
-  await pollWorker('Bearer '+device.token,[{id:'format',description:'Formatter'}],true,true,true,{applications:['Fixture Local App'],services:['Fixture Local MCP']});
+  await pollWorker('Bearer '+device.token,[{id:'format',description:'Formatter'},{id:'mcp:fixture',provider:'local-mcp',description:'This device query'}],true,true,true,{applications:['Fixture Local App'],services:['Fixture Local MCP']});
   const client=await connect(agents[0]), other=await connect(agents[1]);
   const call=(name,args={},c=client)=>c.callTool({name,arguments:args});
   const toolList=await client.listTools();for(const n of ['discover','load','invoke','execute','observe','interrupt','transfer','delegate']) assert(toolList.tools.some(t=>t.name===n));
@@ -124,6 +124,19 @@ try {
   const records=await get('/api/execution-records?limit=200');assert(records.records.some(r=>r.task_id===task.task_id&&r.state==='cancelled'));
   assert(records.records.some(r=>r.kind==='activity'));const text=JSON.stringify(records);
   for(const s of ['sensitive-search-marker','secret-output-marker','sensitive-token-marker',device.token]) assert(!text.includes(s));
+  const queryService=result.resources.find(r=>r.provider==='local-mcp');
+  assert(queryService.type==='Service' && queryService.operations.includes('invoke'));
+  assert.deepEqual(unpack(await call('load',{ids:[queryService.id]})).loaded[0].invocation.arguments,{request_id:'<unique-id>'});
+  const action={type:'mcp.query',id:'mcp:fixture'}, target={device_id:device.id};
+  const runQuery=a=>call('execute',{target,action:a,idempotency_key:'query-one'});
+  for (const bad of [{...action,input:'injected'},{...action,args:['injected']},{...action,input_task_id:task.task_id},{...action,type:'wasi.run'}]) {
+    assert((await runQuery(bad)).isError);
+  }
+  assert((await call('invoke',{id:queryService.id,tool:'replacement',arguments:{request_id:'query-one'}})).isError);
+  assert((await call('invoke',{id:queryService.id,arguments:{request_id:'query-one'}},other)).isError);
+  const queryTask=unpack(await runQuery(action));
+  const sameQuery=unpack(await call('invoke',{id:queryService.id,arguments:{request_id:'query-one'}}));
+  assert.equal(typeof queryTask.task_id,'string');assert.equal(queryTask.task_id,sameQuery.task_id);
   const {DatabaseSync}=await import('node:sqlite');
   const history=new DatabaseSync(path.join(folder,'worker-jobs.sqlite'));
   const stamp=Date.now()-60_000;
@@ -138,8 +151,8 @@ try {
   } finally {history.close();}
   const old=await get('/api/execution-records?kind=task&query=older_record_259');
   assert.equal(old.total,1);assert.equal(old.records[0].id,'older_record_259');
-  const fullPage=await get('/api/execution-records?kind=task&query=office%20alpha&offset=260&limit=1');
-  assert.equal(fullPage.total,261);assert.equal(fullPage.records[0].id,'older_record_259');
+  const fullPage=await get('/api/execution-records?kind=task&query=office%20alpha&offset=261&limit=1');
+  assert.equal(fullPage.total,262);assert.equal(fullPage.records[0].id,'older_record_259');
   const mixed=await get('/api/execution-records?query=alpha&offset=260&limit=4');
   assert(mixed.total>=261 && mixed.records.length===Math.min(4,mixed.total-260));
   assert.equal((await fetch(base+'/api/resources?offset=-2',{headers:owner})).status,400);

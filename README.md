@@ -17,7 +17,7 @@ https://github.com/user-attachments/assets/65d27713-cf4a-40f5-bc13-f3fe526960ca
 
 ---
 
-## 统一资源目录与任务委派（2.2.0-alpha.1）
+## 统一资源目录与任务委派（2.2.0-alpha.2）
 
 打开「统一资源」按类型、名称或状态查找资源。设备、Agent、应用、服务、项目、Skill、知识、Prompt 和 Workflow 各有稳定的资源 ID。调用者只看到自己有权发现的资源。原接口继续返回已有的数据结构；MCP 客户端显式传入 `discover({unified:true, query:"..."})` 可获取统一目录，也可按 `resource_types` 过滤。返回条目的 `operations` 表明可执行的动作。`load` 可读取资源说明，`invoke` 沿用授权工具及绑定的上游 MCP。仅被设备发现的软件会标为「已发现」。
 
@@ -28,6 +28,8 @@ https://github.com/user-attachments/assets/65d27713-cf4a-40f5-bc13-f3fe526960ca
 | `transfer` | `{source_task_id,target:{device_id},idempotency_key}` 把成功任务的文件实际送入另一台已授权设备的收件箱。目的端验字节数和 SHA-256，原子保存到专用目录后再发回执；可用 `observe` 核对结果 |
 
 **本机配置。** 在设备私有配置中，可用 `share_inventory: true` 发布本机可发现的应用和 Codex MCP 服务名称。只上传名称和类型。需要 Codex 文本委派时，设置 `codex` 为已登录 Codex 的绝对可执行路径。Worker 为每项委派创建独立线程，固定初始化完成后，再用 app-server 的 `thread/sample` 处理提交的文本。工具调用样本会结束任务，原文不会作为可执行的 Codex turn 重试。需要支持该协议的本机 Codex 版本。
+
+设备已配置的 stdio MCP 可以通过公共 Relay 调用。在 Mac 的私有 Worker 配置中，用 `mcp_queries` 绑定一个只读工具和固定参数。客户端在「统一资源 → 服务」找到它后，用 `invoke` 和资源 ID 发起查询，再用 `observe` 取得结果。设备端会重新检查 MCP 工具的只读声明并在本机调用。后续增加同类服务只需修改设备配置。配置和示例见 [Worker 使用说明](worker/README.md)。
 
 macOS 可另外开启 `native_plist: true` 使用系统自带的 `plutil` 处理 JSON。它只接收内联数据，输出 XML 或二进制 plist。通过设备发现结果查看可调用的资源 ID。网页与桌面工具的实际调用权由各自绑定的能力决定。
 

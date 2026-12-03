@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pendingInbox, receiveTransfer, inboxReceipt, syncDirectory } from './inbox.mjs';
 import { openWakeChannel } from './wake-channel.mjs';
 import { workerInventory } from './inventory.mjs';
+import { readLocalQueries, runLocalQuery } from './local-mcp.mjs';
 import { nativePlist, plistAvailable, runNativePlist } from './native-plist.mjs';
 
 const toolId = /^[a-z][a-z0-9_.-]{0,63}$/;
@@ -44,8 +45,9 @@ export async function readConfig(file) {
     if (!(await fs.stat(conf.codex)).isFile()) throw Error('codex 路径必须为程序文件。');
   }
   if (conf.native_plist !== undefined && typeof conf.native_plist !== 'boolean') throw Error('native_plist 须为布尔值。');
+  const mcpQueries=await readLocalQueries(conf.mcp_queries);
   const instance = digest(url.origin + '\n' + conf.token).slice(0,24);
-  return { origin: url.origin, token: conf.token, nativePlist:conf.native_plist===true, shareInventory:conf.share_inventory===true, wasmtime: conf.wasmtime, codex:conf.codex, toolsDir: conf.tools_dir,
+  return { origin: url.origin, token: conf.token, mcpQueries, nativePlist:conf.native_plist===true, shareInventory:conf.share_inventory===true, wasmtime: conf.wasmtime, codex:conf.codex, toolsDir: conf.tools_dir,
     inbox: path.join(path.dirname(path.resolve(file)), 'inbox-' + instance),
     outbox: path.join(path.dirname(path.resolve(file)), 'pending-' + instance) };
 }
@@ -138,6 +140,7 @@ export async function discover(dir) {
 async function availableTools(conf) {
   const tools = conf.toolsDir ? await discover(conf.toolsDir) : new Map();
   if (conf.nativePlist && await plistAvailable()) tools.set(nativePlist.id,nativePlist);
+  for (const query of conf.mcpQueries||[]) tools.set(query.id,query);
   return tools;
 }
 
@@ -294,9 +297,10 @@ export async function tick(conf) {
     } else {
       const tool = tools.get(job.tool_id);
       if (!tool) throw Error('设备上没有此工具');
-      const output = tool.id===nativePlist.id
-        ? await runNativePlist(job.args,job.input,controller.signal)
-        : await runTool(conf.wasmtime,tool,job.args,job.input,controller.signal);
+      let output;
+      if (tool.provider==='local-mcp') output=await runLocalQuery(tool,job.args,job.input,controller.signal);
+      else if (tool.id===nativePlist.id) output=await runNativePlist(job.args,job.input,controller.signal);
+      else output=await runTool(conf.wasmtime,tool,job.args,job.input,controller.signal);
       result = {task_id:job.task_id,output};
     }
   } catch(e) {

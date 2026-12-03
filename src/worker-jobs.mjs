@@ -21,6 +21,7 @@ const MAX_INPUT = 32 * 1024;
 const TRANSFER = 'artifact/transfer';
 const CODEX_TEXT = 'codex.text';
 const PLIST_TOOL = 'macos:plutil';
+const MCP_QUERY_ID = /^mcp:[a-z][a-z0-9_-]{0,39}$/;
 let connection;
 
 async function database() {
@@ -128,15 +129,24 @@ function boundedText(value, bytes) {
 }
 
 function validTools(tools) {
-  assert(Array.isArray(tools) && tools.length <= 64 + Number(tools.some(tool=>tool?.id===PLIST_TOOL)), 400, '设备工具清单无效');
+  assert(Array.isArray(tools) && tools.length<=81,400,'设备工具清单无效');
   const ids = new Set();
+  let queries=0,wasi=0;
   return tools.map(tool => {
-    const plist = tool?.id===PLIST_TOOL;
     assert(tool && boundedText(tool.id,64) && !ids.has(tool.id),400,'工具标识无效或重复');
-    assert(plist ? tool.provider==='macos-plutil' : TOOL_ID.test(tool.id) && tool.id!==CODEX_TEXT && (tool.provider===undefined || tool.provider==='wasi'),400,'工具来源或标识无效');
-    assert(boundedText(tool.description, 512), 400, '工具说明无效');
+    let provider;
+    if (MCP_QUERY_ID.test(tool.id)) {
+      assert(tool.provider==='local-mcp' && ++queries<=16,400,'本机 MCP 查询无效或过多');
+      provider='local-mcp';
+    } else if (tool.id===PLIST_TOOL) {
+      assert(tool.provider==='macos-plutil',400,'原生工具来源无效');
+      provider='macos-plutil';
+    } else {
+      assert(TOOL_ID.test(tool.id) && tool.id!==CODEX_TEXT && (tool.provider===undefined || tool.provider==='wasi') && ++wasi<=64,400,'工具来源或标识无效');
+    }
+    assert(boundedText(tool.description,512),400,'工具说明无效');
     ids.add(tool.id);
-    return plist ? {id:tool.id,description:tool.description,provider:'macos-plutil'} : {id:tool.id,description:tool.description};
+    return {id:tool.id,description:tool.description,...(provider?{provider}:{})};
   });
 }
 
@@ -314,9 +324,12 @@ export async function submitDeviceJob(agentId, request, {codexText=false} = {}) 
   assert((tool_id===CODEX_TEXT)===codexText,400,'请通过专用的文本委派接口提交');
   if (codexText) assert(!hasReference && Array.isArray(args) && args.length===1 &&
     ['summary','action_items'].includes(args[0]) && typeof input==='string' && Buffer.byteLength(input)<=8192,400,'文本委派参数无效');
-  assert(boundedText(device_id, 100) && boundedText(tool_id,64) && (TOOL_ID.test(tool_id) || tool_id===PLIST_TOOL), 400, '任务目标无效');
+  assert(boundedText(device_id, 100) && boundedText(tool_id,64) && (TOOL_ID.test(tool_id) || tool_id===PLIST_TOOL || MCP_QUERY_ID.test(tool_id)), 400, '任务目标无效');
   assert(boundedText(request_id,128) && /^[a-zA-Z0-9_.:-]{1,128}$/.test(request_id), 400, '请求标识无效');
   assert(Array.isArray(args) && args.length <= 16 && args.every(arg => boundedText(arg,256)), 400, '工具参数无效');
+  if (MCP_QUERY_ID.test(tool_id)) {
+    assert(args.length===0 && input==='' && !hasReference && Object.keys(request).every(k=>['device_id','tool_id','request_id','args','input'].includes(k)),400,'本机固定查询不接收远端输入或参数');
+  }
   if (tool_id===PLIST_TOOL) assert(args.length===0 || (args.length===1 && ['xml1','binary1'].includes(args[0])),400,'属性列表格式须为 xml1 或 binary1。');
   if (hasReference) {
     assert(!Object.hasOwn(request,'input') && boundedText(input_task_id,100),400,'请选择文本输入或有效的输入产物任务 ID');

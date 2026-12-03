@@ -1,6 +1,6 @@
 {
   "name": "relay-agent-hub",
-  "version": "2.2.0-alpha.1",
+  "version": "2.2.0-alpha.2",
   "private": true,
   "description": "Relay · 个人 Agent 能力库 — 收藏 Skill / Prompt / 工具 / 流程，通过一个 MCP 端点给 Claude Code、Codex、Cursor 使用，并能以你的身份读取已登录的网站",
   "type": "module",

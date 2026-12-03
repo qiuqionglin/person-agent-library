@@ -80,10 +80,15 @@ async function resourceRows({agent,owner=false},types) {
             device_id:d.id,device_name:d.name,status:d.online?'discovered':'offline',operations:['load']});
         }
       }
-      if (d.revoked || !wanted.has('Application')) continue;
-      for(const t of d.tools||[]) rows.push({id:key('application',d.id,t.id),native_id:t.id,
-        device_id:d.id,device_name:d.name,type:'Application',name:t.id,description:t.description,provider:t.provider==='macos-plutil'?'macos-plutil':'wasi',
-        status:d.online?'ready':'offline',operations:d.online?['load','execute','invoke']:['load']});
+      if (d.revoked) continue;
+      for (const t of d.tools||[]) {
+        const localMcp=t.provider==='local-mcp';
+        const type=localMcp?'Service':'Application';
+        if (!wanted.has(type)) continue;
+        rows.push({id:key(localMcp?'local-mcp':'application',d.id,t.id),native_id:t.id,
+          device_id:d.id,device_name:d.name,type,name:t.id,description:t.description,provider:t.provider||'wasi',
+          status:d.online?'ready':'offline',operations:d.online?['load','execute','invoke']:['load']});
+      }
     }
   }
   return rows.sort(compare);
@@ -102,7 +107,7 @@ export async function catalog(principal,options={}) {
 
 export async function findCatalogResource(agent,id) {
   const origin = id.slice(catalogPrefix.length).split('/')[0];
-  const types={ability:Object.values(abilityTypes),agent:['Agent'],device:['Device'],application:['Application'],'installed-app':['Application'],'configured-mcp':['Service'],'codex-text':['Agent'],'site-account':['Service'],project:['Project']}[origin];
+  const types={ability:Object.values(abilityTypes),agent:['Agent'],device:['Device'],application:['Application'],'installed-app':['Application'],'configured-mcp':['Service'],'local-mcp':['Service'],'codex-text':['Agent'],'site-account':['Service'],project:['Project']}[origin];
   if (!Array.isArray(types)) return null;
   const rows=await resourceRows({agent},types);
   return rows.find(row=>row.id===id)||null;

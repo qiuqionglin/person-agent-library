@@ -14,6 +14,8 @@ label=com.qiuqionglin.relay-document-worker
 plist="$HOME/Library/LaunchAgents/$label.plist"
 domain="gui/$(id -u)"
 mkdir -p "$base/app" "$HOME/Library/LaunchAgents"
+cp "$src/local-mcp.mjs" "$base/app/local-mcp.mjs.new"
+mv "$base/app/local-mcp.mjs.new" "$base/app/local-mcp.mjs"
 cp "$src/inventory.mjs" "$base/app/inventory.mjs.new"
 mv "$base/app/inventory.mjs.new" "$base/app/inventory.mjs"
 cp "$src/inbox.mjs" "$base/app/inbox.mjs.new"

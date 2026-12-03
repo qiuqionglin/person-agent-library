@@ -88,3 +88,23 @@ node scripts/worker-channel-check.mjs "/absolute/path/to/wasmtime"
 通过 `execute` 指定 `action.type` 为 `native.plist`、`action.id` 为 `macos:plutil`。可传空参数数组生成 XML，或传 `["binary1"]` 生成二进制。用 `observe` 读取任务状态，使用 `transfer` 将产物发送至另一台已绑定的设备。
 
 本机回归检查为 `node scripts/native-plist-check.mjs`。它启动一个临时 Relay 和两个独立设备身份，检查 Mac 生成的两种属性列表，以及目标设备收件箱中的二进制内容。
+
+## 把本机 stdio MCP 接入 Relay
+
+在设备上的 Worker 配置文件（0600）中添加 `mcp_queries`。每项绑定一个本机已安装并由设备所有者核实的只读工具。例如，下面的配置把某个已安装服务的 `status` 工具作为 `mcp:app-status` 提供给绑定的 Agent。请替换程序路径、启动参数与工具名称。
+
+```json
+{
+  "mcp_queries": [{
+    "id": "app-status",
+    "description": "查询本机应用的连接状态",
+    "command": "/absolute/path/to/installed-mcp-server",
+    "args": ["--stdio"],
+    "tool": "status"
+  }]
+}
+```
+
+有账号等固定参数时可在该项中增加 `"tool_args": {"account": "本机选择的账号"}`。重启 Worker 后，通过 `discover({unified:true,resource_types:["Service"]})` 查找服务。调用 `execute({target:{device_id},action:{type:"mcp.query",id:"mcp:app-status"},idempotency_key:"status-001"})` 会返回可通过 `observe` 跟踪的任务 ID。
+
+每次执行前，Worker 握手并读取上游工具声明，要求 `readOnlyHint:true`，再检查本机固定参数满足工具的必填项和类型。服务端目录只保存设备公布的标识、说明和来源。成功结果以最大 64 KiB 的纯文本文件交付。每次调用最长 20 秒，可通过 `interrupt` 中断。

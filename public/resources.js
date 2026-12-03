@@ -7,7 +7,7 @@ const states = {
   pending: '待连接', expired: '已过期', revoked: '已撤销', bookmarked: '已收藏',
   recorded: '已记录', blocked: '已阻止', queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败', cancelling: '等待停止', unconfirmed: '等待核实收件回执', interrupted: '已中断', cancelled: '已取消',
 };
-const providers = { library:'能力库', http:'HTTP', mcp:'MCP', website:'网站', wasi:'WASI', codex:'Codex', macos:'本机应用', 'codex-config':'Codex MCP 配置', 'macos-plutil':'macOS plutil', relay:'Relay', git:'Git' };
+const providers = { library:'能力库', http:'HTTP', mcp:'MCP', 'local-mcp':'本机 MCP', website:'网站', wasi:'WASI', codex:'Codex', macos:'本机应用', 'codex-config':'Codex MCP 配置', 'macos-plutil':'macOS plutil', relay:'Relay', git:'Git' };
 const operations = {
   load:'加载', invoke:'调用', execute:'执行', site_read:'读取网页', site_fetch:'站内请求', observe:'查看记录',
   transfer:'传输产物', delegate:'委派', read_resource:'读取资源',

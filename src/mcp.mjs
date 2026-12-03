@@ -163,7 +163,7 @@ const TOOLS = [
   {
     name: 'device_tools',
     title: '发现设备工具',
-    description: '列出所有者绑定给当前 Agent 的设备、在线状态和设备已登记的 WASI 或原生文档工具。按 id 选择设备和工具。',
+    description: '列出所有者绑定给当前 Agent 的设备、在线状态和设备已登记的 WASI 工具、原生文档工具或固定只读 MCP 查询。按 id 选择设备和工具。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -196,7 +196,7 @@ const TOOLS = [
   {
     name: 'relay_execute',
     title: '提交设备任务',
-    description: '在已绑定设备上异步运行已登记的文档工具。WASI 工具使用 wasi.run，macOS 属性列表转换使用 native.plist。device_tools 返回可用动作 ID。输入为 UTF-8 文本，同一请求重试沿用幂等键和原参数。返回 task_id 和 state。',
+    description: '在已绑定设备上异步运行已登记的文档工具。WASI 工具使用 wasi.run，macOS 属性列表转换使用 native.plist，本机固定只读 MCP 查询使用 mcp.query。device_tools 返回可用动作 ID。输入为 UTF-8 文本，同一请求重试沿用幂等键和原参数。返回 task_id 和 state。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -207,7 +207,7 @@ const TOOLS = [
         action: {
           type: 'object',
           properties: {
-            type: { type: 'string', enum: ['wasi.run','native.plist'] },
+            type: { type: 'string', enum: ['wasi.run','native.plist','mcp.query'] },
             id: { type: 'string', description: '设备上登记的工具 ID' },
             args: { type: 'array', maxItems: 16, items: { type: 'string' } },
             input: { type: 'string', description: '最多 32 KiB UTF-8 文本，默认空文本' },
@@ -318,9 +318,10 @@ async function callTool(ctx, name, args) {
       if (name === 'relay_execute') {
         const { target, action, idempotency_key } = args;
         if (!hasOnlyFields(args, ['target','action','idempotency_key']) || !hasOnlyFields(target, ['device_id']) ||
-            !hasOnlyFields(action, ['type','id','args','input','input_task_id']) || !['wasi.run','native.plist'].includes(action.type)) {
+            !hasOnlyFields(action, ['type','id','args','input','input_task_id']) || !['wasi.run','native.plist','mcp.query'].includes(action.type)) {
           return textResult('请选择目标设备并提交支持的文档动作。', true);
         }
+        if ((action.type==='mcp.query') !== (typeof action.id==='string' && action.id.startsWith('mcp:'))) return textResult('设备动作与工具类型不匹配',true);
         if ((action.type==='native.plist') !== (action.id==='macos:plutil')) return textResult('设备动作与工具类型不匹配',true);
         if (action.type === 'native.plist' && action.args !== undefined &&
             (!Array.isArray(action.args) || action.args.length > 1 || action.args.some(format => !['xml1','binary1'].includes(format)))) {
@@ -427,6 +428,7 @@ async function callTool(ctx, name, args) {
         const item={...resource};
         if (resource.type==='Application' && resource.operations.includes('invoke')) item.invocation={tool:'invoke',id:resource.id,
           arguments:{request_id:'<unique-id>',args:[],input:'<text>'}};
+        if (resource.provider==='local-mcp' && resource.operations.includes('invoke')) item.invocation={tool:'invoke',id:resource.id,arguments:{request_id:'<unique-id>'}};
         if (resource.operations.includes('delegate')) item.invocation={tool:'delegate',target:{device_id:resource.device_id},
           task:'summary',text:'<text>',idempotency_key:'<unique-id>'};
         if (a && ['Skill','Knowledge','Prompt'].includes(resource.type)) {
@@ -481,7 +483,8 @@ async function callTool(ctx, name, args) {
     if (typeof args.id==='string' && args.id.startsWith(catalogPrefix)) {
       const resource=await findCatalogResource(agent,args.id);
       if(!resource || !resource.operations.includes('invoke')) return textResult({status:'blocked',reason:'资源不存在或不可调用'},true);
-      if(resource.type==='Application') {
+      if(resource.type==='Application' || resource.provider==='local-mcp') {
+        if(resource.provider==='local-mcp' && args.tool!==undefined) return textResult('本机固定查询不支持指定上游工具',true);
         const input=args.arguments||{};
         if(!hasOnlyFields(input,['args','input','input_task_id','request_id'])) return textResult('设备操作参数无效',true);
         try { return textResult(await submitDeviceJob(agent.id,{...input,device_id:resource.device_id,tool_id:resource.native_id})); }
