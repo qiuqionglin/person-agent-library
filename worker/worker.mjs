@@ -257,6 +257,8 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node canonicalizes the module URL. macOS /var and user-facing launcher paths can be symlinks.
+const entry = process.argv[1] && await fs.realpath(process.argv[1]).catch(() => null);
+if (entry && entry === fileURLToPath(import.meta.url)) {
   main().catch(e=>{console.error(e.message);process.exitCode=1;});
 }

@@ -3,6 +3,8 @@ import { createServer } from 'node:http';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { discover, readConfig, runTool, tick } from './worker.mjs';
 
@@ -50,6 +52,10 @@ try {
   await fs.chmod(file,0o644);
   await assert.rejects(readConfig(file),/0600/);
   await fs.chmod(file,0o600);
+  const launcher = path.join(root,'linked-worker.mjs');
+  await fs.symlink(fileURLToPath(new URL('./worker.mjs',import.meta.url)),launcher);
+  const cli = JSON.parse(execFileSync(process.execPath,[launcher,'check',file],{encoding:'utf8'}));
+  assert.deepEqual(cli.tools,['echo']);
   const conf=await readConfig(file), catalog=await discover(tools);
   assert.deepEqual([...catalog.keys()],['echo']);
   const local=await runTool(runtime,catalog.get('echo'),flags,input);
