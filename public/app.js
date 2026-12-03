@@ -1,5 +1,6 @@
 /* 个人 Agent 能力库 — 画廊式前端 */
 import { renderProjects } from './projects.js';
+import { renderWorkers } from './workers.js';
 import { openDocumentPreview } from './document-preview.js';
 
 /* ============================== 基础工具 ============================== */
@@ -1160,11 +1161,12 @@ const PAGES = [
   ['projects', 'folder', '代码项目', null],
   ['collections', 'folder', '集合', 'collections'],
   ['sites', 'globe', '网站', 'sites'],
+  ['workers', 'wifi', '设备与工具', null],
   ['agents', 'plug', '连接 Agent', 'agents'],
   ['approvals', 'bell', '待确认', 'approvals'],
   ['logs', 'history', '记录', null],
 ];
-const ALL_PAGES = ['library', 'projects', 'collections', 'sites', 'agents', 'approvals', 'logs', 'trial', 'runs', 'settings'];
+const ALL_PAGES = ['library', 'projects', 'collections', 'sites', 'workers', 'agents', 'approvals', 'logs', 'trial', 'runs', 'settings'];
 
 function go(page, collection = 'all') {
   const hash = page === 'library' && collection !== 'all' ? `#library/${collection}` : `#${page}`;
@@ -1236,6 +1238,7 @@ function render() {
   paintNav();
   ({
     projects: () => renderProjects({api, esc, modal, closeModal, toast, confirmAsk}),
+    workers: () => renderWorkers({ api, esc, ic, modal, closeModal, toast, copyText, confirmAsk, owner: S.user?.role === 'owner' }),
     library: renderLibrary, collections: renderCollections, sites: renderSites, agents: renderAgents,
     logs: renderLogs, trial: renderTrial, approvals: renderApprovals, runs: renderRuns, settings: renderSettings,
   }[S.page] || renderLibrary)();
@@ -1247,7 +1250,7 @@ function paintAll() {
 
 function paintNav() {
   const ov = S.overview || {};
-  $('#nav').innerHTML = PAGES.map(([p, i, n, key]) => {
+  $('#nav').innerHTML = PAGES.filter(([page]) => page !== 'workers' || S.user?.role === 'owner').map(([p, i, n, key]) => {
     const c = key ? ov[key] : null;
     const hot = key === 'approvals' && c > 0;
     return `<button data-nav="${p}" class="${S.page === p ? 'active' : ''} ${hot ? 'hot' : ''}">${ic(i)}${n}${c != null && (key !== 'approvals' || c > 0) ? `<span class="navcount">${c}</span>` : ''}</button>`;

@@ -11,6 +11,8 @@ import {
 import { executeAbility, getApproval } from './executor.mjs';
 import { getRun } from './workflow.mjs';
 import { sitesForAgent, siteRead, siteFetch, getSiteApproval } from './sites.mjs';
+import { listDeviceTools, submitDeviceJob, getDeviceJob } from './worker-jobs.mjs';
+import { HttpError, tokenize } from './util.mjs';
 
 const PROTOCOL_VERSION = '2025-06-18';
 const SERVER_INFO = { name: 'relay', version: '2.0.0' };
@@ -24,7 +26,7 @@ const TOOLS = [
     name: 'discover',
     title: '发现能力',
     description:
-      '搜索当前 Agent 被授权访问的个人能力（Skill / Prompt / MCP 工具 / Workflow / 资料）。只返回已启用的能力摘要；返回的 id 可传给 load、read_resource 或 invoke。',
+      '搜索当前 Agent 被授权访问的个人能力（Skill / Prompt / MCP 工具 / Workflow / 资料）。已启用能力的 id 可传给 load、read_resource 或 invoke。查询已绑定设备的文档工具可以使用 include_device_tools 或 device_tools。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -32,6 +34,7 @@ const TOOLS = [
         collection: { type: 'string', description: '可选：限定集合 id 或集合名称' },
         kind: { type: 'string', enum: KINDS, description: '可选：限定能力类型' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: '返回条数，默认 8' },
+        include_device_tools: { type: 'boolean', description: '可选：提供关键词且未限定集合或类型时，同时返回当前 Agent 的匹配设备工具（device_matches）。' },
       },
       additionalProperties: false,
     },
@@ -151,6 +154,38 @@ const TOOLS = [
     description: '列出能力集合及当前 Agent 在每个集合中可发现的能力数量。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
+  {
+    name: 'device_tools',
+    title: '发现设备工具',
+    description: '列出所有者绑定给当前 Agent 的设备、在线状态和设备本地提供的 WASI 文档工具。按 id 选择设备和工具。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'device_run',
+    title: '在设备上处理文档',
+    description: '在所选设备运行 device_tools 列出的工具。输入为 UTF-8 文本，参数作为独立字符串传入 WASI 模块；工具从标准输入读取文本、向标准输出生成文件。可用 --help 查询支持的参数。重试同一任务请沿用 request_id 和原参数。用 device_result 查看进度并领取文件。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        device_id: { type: 'string' }, tool_id: { type: 'string' },
+        args: { type: 'array', items: { type: 'string' }, description: '传给工具的参数列表，无参数传空数组' },
+        input: { type: 'string', description: 'UTF-8 文本，最大 32 KiB；查看帮助时可传空字符串' },
+        request_id: { type: 'string', description: '本次任务的唯一标识，同一次重试使用相同值' },
+      },
+      required: ['device_id', 'tool_id', 'args', 'input', 'request_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'device_result',
+    title: '读取设备任务结果',
+    description: '按 task_id 查看任务状态。完成后返回文件名、摘要和可由 resources/read 读取的 URI；仅支持工具调用的客户端可传 include_data=true 获取 Base64 文件。',
+    inputSchema: {
+      type: 'object',
+      properties: { task_id: { type: 'string' }, include_data: { type: 'boolean' } },
+      required: ['task_id'], additionalProperties: false,
+    },
+  },
 ];
 
 function textResult(obj, isError = false) {
@@ -171,8 +206,31 @@ function unauthorized(res) {
 async function callTool(ctx, name, args) {
   const { agent, token } = ctx;
 
+  if (name === 'device_tools' || name === 'device_run' || name === 'device_result') {
+    try {
+      if (name === 'device_tools') return textResult(await listDeviceTools(agent.id));
+      if (name === 'device_run') return textResult(await submitDeviceJob(agent.id, args));
+      if (args.include_data !== undefined && typeof args.include_data !== 'boolean') {
+        return textResult('include_data 必须是布尔值', true);
+      }
+      const job = await getDeviceJob(agent.id, args.task_id);
+      if (!job.output) return textResult(job);
+      const { data_base64, ...file } = job.output;
+      const resource_uri = 'relay://device-jobs/' + encodeURIComponent(job.task_id) + '/output';
+      const output = { ...file, size_bytes: Buffer.byteLength(data_base64, 'base64'), resource_uri };
+      if (args.include_data === true) output.data_base64 = data_base64;
+      return textResult({ ...job, output });
+    } catch (error) {
+      if (error instanceof HttpError && error.status < 500) return textResult(error.message, true);
+      throw error;
+    }
+  }
+
   if (name === 'discover') {
     const q = String(args.query || '');
+    if (args.include_device_tools !== undefined && typeof args.include_device_tools !== 'boolean') {
+      return textResult('include_device_tools 必须是布尔值', true);
+    }
     let collectionId = null;
     if (args.collection) {
       collectionId = getCollection(args.collection)?.id
@@ -185,12 +243,31 @@ async function callTool(ctx, name, args) {
       agentName: agent.name, agentId: agent.id, tokenId: token.id, action: 'discover',
       name: q || '(全部)', result: `返回 ${results.length} 项候选`,
     });
-    return textResult({
+    const found = {
       query: q,
       total: results.length,
       results: results.map((r) => ({ ...summary(r.ability), score: r.score })),
-      hint: results.length ? '用 load 读取说明与调用参数（invocation 字段），read_resource 读取附属文件，invoke 真实执行工具或工作流；需要登录网站时用 list_sites / site_read。' : '没有命中的能力。可换关键词，或由用户在 Relay 中启用能力 / 放宽此 Agent 的集合权限。',
-    });
+      hint: (results.length ? '用 load 读取能力说明，read_resource 读取附属文件，invoke 执行能力。需要登录网站时用 list_sites / site_read。' : '能力库未命中，可换关键词。')
+        + '设备上的文档工具用 device_tools 列出，device_run 提交，device_result 查看进度和取回文件。',
+    };
+    if (args.include_device_tools) {
+      found.device_matches = [];
+      const query = q.trim().toLowerCase().slice(0, 256);
+      if (query && !args.kind && !args.collection) {
+        const words = new Set(tokenize(query));
+        const { devices } = await listDeviceTools(agent.id);
+        for (const device of devices) {
+          for (const tool of device.tools) {
+            const text = (device.name + ' ' + tool.id + ' ' + tool.description).toLowerCase();
+            if (text.includes(query) || tokenize(text).some(word => words.has(word))) {
+              found.device_matches.push({ device_id: device.id, device_name: device.name, online: device.online, tool_id: tool.id, description: tool.description });
+              if (found.device_matches.length >= limit) return textResult(found);
+            }
+          }
+        }
+      }
+    }
+    return textResult(found);
   }
 
   if (name === 'load') {
@@ -355,11 +432,12 @@ export async function handleMcp(req, res, url) {
           id,
           result: {
             protocolVersion: PROTOCOL_VERSION,
-            capabilities: { tools: { listChanged: false } },
+            capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, prompts: { listChanged: false } },
             serverInfo: SERVER_INFO,
             instructions:
               `这是「${ctx.agent.name}」接入的 Relay 个人能力库。当用户任务可能需要个人方法、模板、Skill 或外部工具时，`
               + '先调用 discover 查询，再通过 load / read_resource 加载内容，用 invoke 真实执行工具或工作流。'
+              + '需要在其他设备上处理文档时，用 device_tools 发现已授权工具，再用 device_run 提交和 device_result 取回文件。'
               + '需要用户已登录的网站（如小红书、GitHub 私有仓库）时，用 list_sites 查看可用账号，再用 site_read 读取页面。'
               + '遇到 needs_approval 时请告诉用户去 Relay 的「待确认」批准，再用 check_approval 获取结果。'
               + '只使用被授权的能力，不要臆造 Relay 中不存在的方法。',
@@ -408,6 +486,20 @@ export async function handleMcp(req, res, url) {
       }
       if (method === 'resources/read') {
         const u = String(params?.uri || '');
+        const deviceOutput = /^relay:\/\/device-jobs\/([A-Za-z0-9_-]{1,160})\/output$/.exec(u);
+        if (deviceOutput) {
+          try {
+            const job = await getDeviceJob(ctx.agent.id, deviceOutput[1]);
+            if (job.output) return {
+              jsonrpc: '2.0', id, result: {
+                contents: [{ uri: u, mimeType: job.output.mime_type, blob: job.output.data_base64 }],
+              },
+            };
+          } catch (error) {
+            if (!(error instanceof HttpError) || error.status >= 500) throw error;
+          }
+          return rpcError(id, -32602, '文件尚不可用或无权读取');
+        }
         const doc = u.match(/^relay:\/\/ability\/([^/]+)\/document$/);
         if (doc) {
           const a = getAbility(decodeURIComponent(doc[1]));

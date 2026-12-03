@@ -5,6 +5,10 @@ import { previewPage } from './preview.mjs';
 import { issueDeviceTicket, claimDeviceTicket, devicePolicy, deviceAttempt } from './device.mjs';
 import { siteLoginLinks, siteLoginUrl, loginVerificationKey } from './site-login.mjs';
 import { bookmarkProject, importProject, projectRequest, projects } from './projects.mjs';
+import {
+  listWorkers, createWorker, revokeWorker, authenticateWorker, pollWorker, finishWorkerJob,
+  listWorkerTasks, workerTaskOutput,
+} from './worker-jobs.mjs';
 import { config } from './config.mjs';
 import { db, tables, logEvent, needsSetup, createOwner, hasDemoData, clearDemoData } from './store.mjs';
 import {
@@ -114,6 +118,19 @@ export async function handleApi(req, res, url) {
     return ok(res, devicePolicy(body.siteId, body.accountId, body.token, body.browser));
   }
 
+  if (p === '/worker/poll' || p === '/worker/result') {
+    assert(m === 'POST', 405, '请求方式不正确');
+    const credential = req.headers.authorization;
+    await authenticateWorker(credential, ip);
+    assert(req.headers['content-type']?.split(';')[0].trim() === 'application/json', 415, '请发送 JSON');
+    res.setHeader('Cache-Control','no-store');
+    if (p === '/worker/poll') {
+      const body = await readJson(req, 64 * 1024);
+      return ok(res, await pollWorker(credential, body?.tools));
+    }
+    return ok(res, await finishWorkerJob(credential, await readJson(req, 1450 * 1024)));
+  }
+
   if (p === '/config') {
     return ok(res, {
       demo: config.demoMode,
@@ -165,6 +182,36 @@ export async function handleApi(req, res, url) {
 
   const user = currentUser(req);
   assert(user, 401, '需要登录');
+
+  if (p === '/workers' || p.startsWith('/workers/')) {
+    assert(user.role === 'owner', 403, '仅所有者可以管理执行设备');
+    res.setHeader('Cache-Control', 'no-store');
+    if (m === 'GET' && p === '/workers') return ok(res, await listWorkers());
+    const recent = /^\/workers\/([\w-]+)\/tasks$/.exec(p);
+    if (m === 'GET' && recent) return ok(res, await listWorkerTasks(recent[1]));
+    const artifact = /^\/workers\/([\w-]+)\/tasks\/([\w-]+)\/output$/.exec(p);
+    if (m === 'GET' && artifact) {
+      const output = await workerTaskOutput(artifact[1], artifact[2]);
+      const bytes = Buffer.from(output.data_base64, 'base64');
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': bytes.length,
+        'Content-Disposition': 'attachment; filename="' + output.filename + '"',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'X-Content-Type-Options': 'nosniff',
+      });
+      return res.end(bytes);
+    }
+    const revoke = /^\/workers\/([\w-]+)\/revoke$/.exec(p);
+    assert(m === 'POST' && (p === '/workers' || revoke), 405, '请求方式不正确');
+    const origin = req.headers.origin;
+    assert((!origin || [config.appOrigin,config.publicUrl].includes(origin)) &&
+      !['cross-site','same-site'].includes(req.headers['sec-fetch-site']) &&
+      req.headers['content-type']?.split(';')[0].trim() === 'application/json', 403, '请从 Relay 的设备页面操作');
+    const body = await readJson(req, 2048);
+    if (revoke) return ok(res, await revokeWorker(revoke[1]));
+    return ok(res, await createWorker(body?.name,body?.agent_id));
+  }
 
   if ((p === '/projects' || p.startsWith('/projects/')) && m === 'POST') {
     assert(req.headers['content-type']?.split(';')[0].trim() === 'application/json' && req.headers['sec-fetch-site'] !== 'cross-site', 403, '请从 Relay 项目页面提交');

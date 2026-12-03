@@ -794,3 +794,17 @@ input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;flex-shri
 .git-editor,.git-diff{font:13px/1.5 ui-monospace,monospace;width:100%;white-space:pre;tab-size:4;overflow:auto}
 .git-editor{min-height:38vh}.git-diff{max-height:60vh}
 @media(max-width:760px){.git-columns{grid-template-columns:minmax(0,1fr);gap:0}.git-row{flex-wrap:wrap}.git-toolbar select{max-width:75vw}}
+
+.worker-item{margin:0 0 14px}
+.worker-line,.worker-title,.worker-task{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.worker-title{justify-content:flex-start;flex-wrap:wrap;gap:8px;margin-bottom:4px}
+.worker-title h2{margin:0;overflow-wrap:anywhere}
+.worker-tools{margin:18px 0;padding-top:14px;border-top:1px solid var(--line)}
+.worker-tools h3{margin:0 0 6px}
+.worker-tools ul{padding-inline-start:20px;margin:6px 0}
+.worker-tools li,.worker-task{overflow-wrap:anywhere}
+.worker-item details{border-top:1px solid var(--line);padding-top:12px}
+.worker-item summary{cursor:pointer}
+.worker-task{padding:10px 0;border-bottom:1px solid var(--line-2)}
+.worker-task:last-child{border-bottom:0}
+@media(max-width:600px){.worker-task,.worker-line{align-items:flex-start;flex-wrap:wrap}}

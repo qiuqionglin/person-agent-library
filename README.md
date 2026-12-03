@@ -17,6 +17,38 @@ https://github.com/user-attachments/assets/65d27713-cf4a-40f5-bc13-f3fe526960ca
 
 ---
 
+## 跨设备文档工具（首个 V2 迭代）
+
+在网页的「设备与工具」中，所有者可以把一台安装了 Worker 的 Mac 绑定给指定 Agent。该 Agent 在任意电脑通过同一个 `/mcp` 查询设备、提交转换任务、取回文件。设备上线后会自动发现工具目录中新增的 WASI Preview 1 命令模块。软件包无需专用 Relay 插件或重新部署服务器。
+
+**服务端**使用 Node.js 24，设备任务写入数据目录下独立的 `worker-jobs.sqlite`。首版由 Mac 主动通过 HTTPS 轮询，空闲时约每三秒刷新，无需给 Mac 分配公网地址。一次输入最多 32 KiB UTF-8 文本，输出最多 1 MiB。任务结果保留 24 小时，可在设备页面下载，或用 MCP 资源 API 读取。文档工作进程不继承宿主环境变量，也不挂载家目录或第三方账号凭据。
+
+**设备安装。** 在 Mac 安装 Node.js 和 [Wasmtime](https://github.com/bytecodealliance/wasmtime/releases)，建立当前用户专用的工具目录。网站创建绑定时仅显示一次设备令牌，填入本地权限为 `0600` 的 JSON 文件。`wasmtime` 和 `tools_dir` 要换成真实绝对路径。
+
+```json
+{
+  "origin": "https://relay.example.org",
+  "token": "<设备页生成的令牌>",
+  "wasmtime": "/absolute/path/to/wasmtime",
+  "tools_dir": "/absolute/path/to/my-wasi-tools"
+}
+```
+
+将受信来源的命令模块放入 `tools_dir`，例如 `goat.wasm`。可放置同名的 `goat.json` 声明文件名、MIME 类型和说明；只有 WASI 命令文件也可被发现，默认结果类型为文本。通过下列命令检查配置并注册 Mac 登录自启。
+
+```sh
+node worker/worker.mjs check "/absolute/path/config.json"
+worker/install-macos.sh "/absolute/path/config.json"
+```
+
+| MCP 工具 | 用法 |
+| --- | --- |
+| `device_tools` | 取得当前 Agent 可访问的设备、在线状态和工具清单 |
+| `device_run` | 传入 `device_id`、`tool_id`、`args`、`input`、`request_id`。同一任务重试沿用原标识和参数，返回同一 `task_id` |
+| `device_result` | 传入 `task_id` 查询状态。成功时获取文件引用及 SHA-256，`include_data: true` 可直接取回 Base64 字节 |
+
+可用 Go 的 `GOOS=wasip1 GOARCH=wasm` 从源码编译 `gofmt` 或 [GoAT](https://github.com/blampe/goat) 等支持标准输入/输出的工具。GoAT 将 ASCII 图形转为 SVG，元数据可使用 `{"description":"ASCII 图形转为 SVG","mime_type":"image/svg+xml","filename":"diagram.svg"}`。新模块放入目录后由下一次轮询登记。需要本机登录态的应用应通过单独授权的适配器接入；文档 Worker 处理无凭据的输入和输出。
+
 ## 三种用法
 
 | 你想做什么 | 怎么做 |
