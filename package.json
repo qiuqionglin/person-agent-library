@@ -1,0 +1,32 @@
+{
+  "name": "relay-agent-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Relay · 个人 Agent 能力库 — 收藏 Skill / Prompt / 工具 / 流程，通过一个 MCP 端点给 Claude Code、Codex、Cursor 使用，并能以你的身份读取已登录的网站",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "demo": "DEMO=1 HOST=127.0.0.1 PORT=7077 node server.mjs",
+    "test": "node scripts/selftest.mjs",
+    "test:sdk": "node scripts/sdk-check.mjs",
+    "test:ui": "node scripts/ui-smoke.mjs",
+    "selftest": "node scripts/selftest.mjs",
+    "test:boot": "node scripts/boot-check.mjs",
+    "test:exec": "node scripts/exec-check.mjs",
+    "test:browser": "node scripts/browser-check.mjs",
+    "test:migrate": "node scripts/migrate-check.mjs",
+    "test:github": "node scripts/github-check.mjs"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qiuqionglin/person-agent-library.git"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.22.0"
+  }
+}

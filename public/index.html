@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>person agent library</title>
+<link rel="icon" href="/favicon.ico?v=__V__" type="image/x-icon">
+<link rel="icon" href="/assets/favicon.svg?v=__V__" type="image/svg+xml" sizes="any">
+<link rel="stylesheet" href="/styles.css?v=__V__">
+<style>
+  /* 启动提示层：不依赖 styles.css，确保样式没加载时也能看到 */
+  #boot{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#fbfbfa;z-index:999;
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#141a1f}
+  #boot .box{max-width:520px;width:100%;text-align:center}
+  #boot .spin{width:26px;height:26px;margin:0 auto 14px;border:3px solid #d9e7e2;border-top-color:#12655a;border-radius:50%;animation:bootspin .8s linear infinite}
+  #boot.err .spin{display:none}
+  #boot h1{font-size:16px;margin:0 0 6px;font-weight:650}
+  #boot p{margin:0;color:#6b7a82;font-size:13px}
+  #boot pre{display:none;text-align:left;margin:14px 0 0;padding:12px;background:#fdf1f0;border:1px solid #f0d6d3;border-radius:10px;color:#8f3d38;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:40vh;overflow:auto}
+  #boot.err pre{display:block}
+  #boot button{display:none;margin-top:14px;border:0;border-radius:9px;padding:9px 16px;background:#12655a;color:#fff;font:inherit;font-weight:600;cursor:pointer}
+  #boot.err button{display:inline-block}
+  @keyframes bootspin{to{transform:rotate(360deg)}}
+  @media(prefers-color-scheme:dark){#boot{background:#0e1417;color:#e8eef0}#boot p{color:#8d9ba2}#boot pre{background:#2c1c1b;border-color:#4a2c2a;color:#eaa9a4}}
+</style>
+<script>
+  // 启动失败时在页面上直接显示原因（脚本加载失败 / 运行报错 / 接口不通），而不是一片空白
+  window.__bootFail = function (msg) {
+    var b = document.getElementById('boot');
+    if (!b || b.dataset.done) return;
+    b.className = 'err';
+    b.querySelector('h1').textContent = '页面加载失败';
+    b.querySelector('p').textContent = '请按 Ctrl+Shift+R（Mac：Cmd+Shift+R）强制刷新；仍失败请把下面的信息发给我。';
+    var pre = b.querySelector('pre');
+    pre.textContent = (pre.textContent ? pre.textContent + '\n' : '') + msg + '\n地址：' + location.href + '\n浏览器：' + navigator.userAgent;
+  };
+  window.addEventListener('error', function (e) {
+    var t = e.target;
+    if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) window.__bootFail('资源加载失败：' + (t.src || t.href));
+    else window.__bootFail('脚本错误：' + (e.message || e) + (e.filename ? '\n位置：' + e.filename + ':' + e.lineno : ''));
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    window.__bootFail('启动异常：' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason));
+  });
+  setTimeout(function () {
+    var b = document.getElementById('boot');
+    if (b && !b.dataset.done && b.className !== 'err') window.__bootFail('等待超过 15 秒仍未完成启动。可能是 /app.js 被拦截，或浏览器不支持 ES 模块。');
+  }, 15000);
+</script>
+</head>
+<body>
+<div id="boot"><div class="box"><div class="spin"></div><h1>正在加载个人能力库…</h1><p>正在连接服务</p><pre></pre><button onclick="location.reload()">重新加载</button></div></div>
+<div class="app" id="app" hidden>
+  <header class="topbar">
+    <a class="brand" href="#library" data-brand="1">
+      <img class="logo" src="/assets/favicon.svg?v=__V__" width="32" height="32" alt="">
+      <span class="brand-text"><b>person agent library</b><small>个人 Agent 能力库</small></span>
+    </a>
+    <nav class="nav" id="nav" aria-label="主导航"></nav>
+    <div class="topbar-right">
+      <span class="mode-tag" id="mode-tag"></span>
+      <button class="btn" id="btn-trial" data-icon="play"></button>
+      <div class="usermenu">
+        <button class="userchip" id="userchip" aria-haspopup="menu" aria-expanded="false"><span id="work-avatar">我</span></button>
+        <div class="popover" id="userpop" role="menu" hidden>
+          <div class="pop-name" id="work-name">我的工作空间</div>
+          <div class="pop-mail" id="work-sub"></div>
+          <div class="pop-sep"></div>
+          <button class="pop-item" id="btn-settings" role="menuitem"></button>
+          <button class="pop-item" id="btn-trash" role="menuitem"></button>
+          <div class="pop-sep"></div>
+          <button class="pop-item" id="btn-logout" role="menuitem"></button>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main id="main" class="page"></main>
+</div>
+<div id="drawerroot"></div>
+<div id="modalroot"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script type="module" src="/app.js?v=__V__"></script>
+<script nomodule>window.__bootFail('当前浏览器不支持 ES 模块，请使用新版 Chrome / Edge / Safari / Firefox。');</script>
+</body>
+</html>

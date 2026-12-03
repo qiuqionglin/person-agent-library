@@ -1,0 +1,43 @@
+# 用法：
+#   cp .env.example .env   # 至少填 PUBLIC_URL、APP_ORIGIN
+#   docker compose up -d
+# 默认只监听本机 127.0.0.1:7077，对外访问请在前面配置 HTTPS 反向代理（见 deploy/nginx.conf）。
+services:
+  preview:
+    build: ./preview
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    volumes:
+      - relay-preview:/ipc
+
+  relay:
+    build: .
+    depends_on: [preview]
+    image: relay:latest
+    container_name: relay
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: 7077
+      RELAY_PREVIEW_SOCKET: /ipc/relay-preview/worker.sock
+    ports:
+      - "127.0.0.1:7077:7077"
+    volumes:
+      - relay-data:/data
+      - relay-preview:/ipc:ro
+    # Chromium 在容器里需要更大的共享内存
+    shm_size: "512m"
+
+volumes:
+  relay-data:
+  relay-preview:

@@ -1,0 +1,25 @@
+node_modules
+data
+scripts
+*.log
+.env
+.git
+Dockerfile
+docker-compose.yml
+deploy
+README.md
+
+# Local deployment settings, credentials and backups
+**/.env
+**/*.env
+**/.env.*
+**/*.env.*
+!**/.env.example
+!**/*.env.example
+**/*.pem
+**/*.key
+**/relay.db
+**/relay.db.*
+**/relay-backup*.tgz
+**/relay-backup*.tar.gz
+**/accounts.json

@@ -1,0 +1,11 @@
+{
+  "name": "relay-local-browser",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.22.0",
+    "playwright-core": "1.62.1",
+    "puppeteer-core": "24.43.1"
+  }
+}

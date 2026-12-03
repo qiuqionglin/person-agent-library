@@ -1,0 +1,32 @@
+[Unit]
+Description=Offline document preview renderer for Relay
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=relay-preview
+Group=relay
+RootDirectory=/var/lib/relay-preview-root
+MountAPIVFS=yes
+RuntimeDirectory=relay-preview
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/python3 /opt/relay/preview/worker.py
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateNetwork=true
+PrivateDevices=true
+ProtectProc=invisible
+ProtectSystem=strict
+ProtectHome=true
+BindReadOnlyPaths=/usr /bin /lib -/lib64 /etc/fonts -/etc/libreoffice -/etc/ld.so.cache -/etc/passwd -/etc/group -/etc/nsswitch.conf -/etc/localtime -/var/cache/fontconfig /opt/relay/preview/worker.py
+BindPaths=/run/relay-preview
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=512M,mode=1777
+MemoryMax=1G
+TasksMax=128
+LimitFSIZE=128M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+# Relay · systemd 服务（不用 Docker 时）
+#
+# 安装：
+#   sudo cp deploy/relay.service /etc/systemd/system/relay.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now relay
+#
+# 假设：代码在 /opt/relay，Node 在 /usr/bin/node（用 `which node` 确认）。
+# Node 低于 20 请先升级。
+
+[Unit]
+Description=Relay - personal agent capability library
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/opt/relay
+EnvironmentFile=-/etc/relay/relay.env
+ExecStart=/usr/bin/node server.mjs
+Restart=always
+RestartSec=3
+
+# 安全加固：只能写自己的数据目录
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/relay
+Environment=HOME=/var/lib/relay
+
+# 网站登录会在服务器上启动 Chromium，需要能创建临时目录
+PrivateDevices=false
+
+[Install]
+WantedBy=multi-user.target

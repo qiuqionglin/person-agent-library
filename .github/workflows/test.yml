@@ -1,0 +1,83 @@
+# 持续集成：每次推送都跑一遍后端自检、真实执行与界面冒烟，保证别人拉到的版本是可用的。
+#
+# 会真实访问外网（arXiv、GitHub 公开接口）和本机 Chromium（浏览器登录用例）。
+
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖（测试需要 MCP SDK）与浏览器
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: 启动服务
+        env:
+          DEMO: "1"
+          HOST: 127.0.0.1
+          PORT: 7077
+          ALLOW_PRIVATE_NETWORK: "1"
+        run: |
+          nohup node server.mjs > /tmp/relay.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:7077/healthz && break; sleep 1; done
+          cat /tmp/relay.log
+
+      - name: 后端自检
+        run: node scripts/selftest.mjs
+
+      - name: 真实执行（上游 MCP / HTTP / Workflow / 审批 / 网站）
+        run: node scripts/exec-check.mjs
+
+      - name: 官方 MCP SDK 联调
+        run: node scripts/sdk-check.mjs
+
+      - name: 浏览器登录端到端
+        env:
+          RELAY_URL: http://127.0.0.1:7077
+        run: node scripts/browser-check.mjs
+
+      - name: 迁移（导出 / 导入 / Skill 文件夹）
+        run: |
+          PORT=7098 HOST=127.0.0.1 DATA_DIR=/tmp/mig-a DEMO=1 nohup node server.mjs > /tmp/mig-a.log 2>&1 &
+          PORT=7097 HOST=127.0.0.1 DATA_DIR=/tmp/mig-b DEMO=1 nohup node server.mjs > /tmp/mig-b.log 2>&1 &
+          for p in 7098 7097; do for i in $(seq 1 30); do curl -sf http://127.0.0.1:$p/healthz && break; sleep 1; done; done
+          node scripts/migrate-check.mjs
+
+      - name: GitHub 同步（模拟 GitHub API）
+        run: node scripts/github-check.mjs
+
+      - name: 界面冒烟（截图）
+        run: |
+          # 用 setup-playwright 装好的 chromium-headless-shell
+          SHELL_BIN=$(ls "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell 2>/dev/null | head -1)
+          if [ -z "$SHELL_BIN" ]; then
+            SHELL_BIN=$(ls "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux64/chrome 2>/dev/null | head -1)
+          fi
+          echo "浏览器：$SHELL_BIN"
+          CHROME="$SHELL_BIN" node scripts/ui-smoke.mjs
+
+      - name: 失败时上传日志与截图
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-test-artifacts
+          path: |
+            /tmp/relay.log
+            scripts/shots
+          if-no-files-found: ignore

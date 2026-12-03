@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">person agent library</title>
+  <rect width="64" height="64" rx="14" fill="#176B59"/>
+  <path fill="#FFFDF2" d="M12 12h23.6C45.5 12 52 17.4 52 25.7c0 6.7-3.9 11.7-10.2 13.8l-6.6-7.6c4.8-.2 7.2-2.2 7.2-5.7 0-3.7-2.6-6.2-6.9-6.2H12z"/>
+  <path fill="#AEEBC0" d="M12 26.5h7.2c4.5 0 7.7 1.7 10.9 5.4L47.7 52H35.5L21 35.4V52h-9z"/>
+</svg>
